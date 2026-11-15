@@ -6,6 +6,9 @@ type Type uint8
 const (
 	TypeString Type = iota
 	TypeList
+	TypeHash
+	TypeSet
+	TypeZSet
 )
 
 // Object is a value stored under a key (Redis robj). Later phases add more
@@ -18,7 +21,10 @@ type Object struct {
 	Str []byte // TypeString
 	// List must never be modified in place either; replace it with a new
 	// slice (or a re-slice of the old one) instead. Elements are immutable.
-	List [][]byte // TypeList
+	List [][]byte          // TypeList
+	Hash map[string][]byte // TypeHash
+	Set  map[string]struct{} // TypeSet
+	ZSet *ZSet              // TypeZSet
 }
 
 // NewString returns a string Object that owns s.
@@ -29,6 +35,21 @@ func NewString(s []byte) *Object {
 // NewList returns a list Object that owns items.
 func NewList(items [][]byte) *Object {
 	return &Object{Type: TypeList, List: items}
+}
+
+// NewHash returns a hash Object that owns h.
+func NewHash(h map[string][]byte) *Object {
+	return &Object{Type: TypeHash, Hash: h}
+}
+
+// NewSet returns a set Object that owns s.
+func NewSet(s map[string]struct{}) *Object {
+	return &Object{Type: TypeSet, Set: s}
+}
+
+// NewZSet returns a ZSet Object that owns z.
+func NewZSet(z *ZSet) *Object {
+	return &Object{Type: TypeZSet, ZSet: z}
 }
 
 // DB is the in-memory keyspace. It is not safe for concurrent use: the server

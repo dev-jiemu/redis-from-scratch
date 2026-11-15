@@ -48,6 +48,24 @@ var table = map[string]*command{
 	"rpop":   {"rpop", -2, rpop},
 	"llen":   {"llen", 2, llen},
 	"lrange": {"lrange", 4, lrange},
+	// Hash
+	"hset":    {"hset", -4, hset},
+	"hget":    {"hget", 3, hget},
+	"hdel":    {"hdel", -3, hdel},
+	"hgetall": {"hgetall", 2, hgetall},
+	"hlen":    {"hlen", 2, hlen},
+	// Set
+	"sadd":      {"sadd", -3, sadd},
+	"srem":      {"srem", -3, srem},
+	"smembers":  {"smembers", 2, smembers},
+	"sismember": {"sismember", 3, sismember},
+	"sinter":    {"sinter", -2, sinter},
+	// ZSet
+	"zadd":         {"zadd", -4, zadd},
+	"zscore":       {"zscore", 3, zscore},
+	"zrange":       {"zrange", 4, zrange},
+	"zrangebyscore": {"zrangebyscore", 4, zrangebyscore},
+	"zrem":         {"zrem", -3, zrem},
 }
 
 // Dispatcher looks up a command and runs it against a DB. It implements

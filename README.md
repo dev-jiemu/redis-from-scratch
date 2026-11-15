@@ -36,7 +36,10 @@ make bench   # go test -bench=. -benchmem ./...
 | 1-4 ~ 1-5 | command table / dispatcher, in-memory store | ✅ 완료 |
 | 2-1 | String 보강 (`INCR/DECR/APPEND/MGET/MSET/SETNX`, 정수 오버플로 에러 테스트) | ✅ 완료 |
 | 2-2 | List 기초 (`LPUSH/RPUSH/LPOP/RPOP(count 포함)/LLEN/LRANGE`), WRONGTYPE | ✅ 완료 |
-| 2-3 ~ 7 | 자료구조(Hash/Set/ZSet), TTL, RDB/AOF, 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
+| 2-3 | Hash (`HSET/HGET/HDEL/HGETALL/HLEN`), WRONGTYPE | ✅ 완료 |
+| 2-4 | Set (`SADD/SREM/SMEMBERS/SISMEMBER/SINTER`), WRONGTYPE | ✅ 완료 |
+| 2-5 | ZSet (`ZADD/ZSCORE/ZRANGE/ZRANGEBYSCORE/ZREM`), Skip List + dict 이중 구조 | ✅ 완료 |
+| 3 ~ 7 | TTL, RDB/AOF, 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
 
 ### Phase 1 완료 기준 검증 결과 (2026-11-01, redis-server 8.10.3 대조)
 
@@ -61,11 +64,40 @@ make bench   # go test -bench=. -benchmem ./...
 - List/String 타입 충돌 포함 49개 명령(음수 인덱스·범위 클램핑·count 경계·WRONGTYPE·arity 에러)을 우리 서버와 실제 `redis-server`에 보내 응답 비교: **전부 일치**.
 - List는 `[][]byte`이며 제자리 수정을 하지 않는다: `LPUSH`는 매번 새 슬라이스(O(n)), `RPUSH`는 `append`, `LPOP`/`RPOP`은 재슬라이싱. 비게 되면 키를 삭제한다.
 - **알려진 제한**: `LPOP` 재슬라이싱은 backing array가 앞쪽 원소를 계속 붙잡는다(메모리 반납 안 됨). 양방향 연결 리스트/quicklist 전환은 Phase 5 이후.
+- **Hash / Set (`internal/command/hash.go`, `set.go`)**: `map[string][]byte` / `map[string]struct{}`를 직접 뮤테이트한다. 비게 된 컬렉션은 키 삭제. `HGETALL`·`SMEMBERS`·`SINTER` 결과 순서는 Go 맵 순서에 의존(비결정적).
+- **ZSet (`internal/store/zset.go`, `internal/command/zset.go`)**: dict(`map[string]float64`)와 Skip List의 이중 구조. dict는 `ZSCORE` O(1), Skip List는 `ZRANGE`/`ZRANGEBYSCORE` O(log N)를 담당한다. Skip List 최대 32레벨, 레벨업 확률 0.25. span 필드로 rank 기반 접근(`ZRANGE`)을 O(log N)에 지원한다. `ZSCORE` 반환값은 `strconv.FormatFloat(s, 'g', 17, 64)`로 직렬화(Redis `%.17g` 대응). `+inf`/`-inf`는 `"inf"`/`"-inf"`로 출력.
 - `WRONGTYPE`은 `errWrongType()` 하나로 공유한다(`internal/command/dispatcher.go`). `MGET`은 Redis처럼 String이 아닌 키를 nil로 응답한다.
 
-### 다음에 이어서 할 작업
+### 2-3 ~ 2-5 완료 검증 (2026-11-15)
 
-**Phase 2-3** (구현 계획서 `docs/2026-10-25-redis-implementation-plan.md` 참고). 새 타입 추가 시 타입 검사는 `errWrongType()`을 재사용하고, 비게 된 컬렉션은 키를 삭제한다.
+- Hash(5개), Set(5개), ZSet(5개) 명령을 단위 테스트로 검증. 타입 충돌·arity 오류·경계값 포함.
+- ZSet은 Skip List + dict 이중 구조. 무작위 500개 삽입 후 `ZRANGE 0 -1` 결과가 (score ASC, member LEX) 순으로 정렬됨을 property test로 확인.
+- **알려진 제한**: `ZRANGEBYSCORE` 는 `WITHSCORES` 미지원, `ZRANGE` 는 `BYSCORE/REV/LIMIT` 미지원. `ZADD` 의 `NX/XX/GT/LT/CH` 옵션 미지원.
+- `HGETALL`/`SMEMBERS`/`SINTER` 반환 순서는 Go 맵 순서에 따라 비결정적 (Phase 7의 listpack/intset 도입 전까지 유지).
+
+### 다음에 이어서 할 작업: Phase 3 — TTL / Expiry
+
+구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 3 참고.
+
+#### 작업 목록
+
+| # | 작업 | 완료 기준 |
+|---|------|-----------|
+| 3-1 | `store.DB`에 `expires map[string]int64` 추가 (만료 시각, Unix ms) | — |
+| 3-2 | `EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` — 키에 만료 시각 설정 | 반환값 (0: 키 없음, 1: 설정됨) |
+| 3-3 | `TTL/PTTL` — 남은 시간 반환 (-1: TTL 없음, -2: 키 없음) | Redis 규격 일치 |
+| 3-4 | `PERSIST` — TTL 제거 | 반환값 (0: TTL 없었음, 1: 제거됨) |
+| 3-5 | `SET key value EX sec \| PX ms \| NX \| XX` 옵션 지원 | Phase 1 "차이" 해소 |
+| 3-6 | **Lazy expiry**: 모든 키 접근 경로에 만료 검사 삽입 (`db.Get` 래핑) | `Clock` 인터페이스 주입으로 sleep 없이 테스트 |
+| 3-7 | **Periodic active expiry**: 100ms 주기, 샘플 20개, 25% 초과 시 반복 | 접근 없는 만료 키가 일정 시간 후 메모리에서 제거 |
+| 3-8 | active expiry 시간 상한 — executor를 독점하지 않도록 | 만료 키 100만 개 상황에서 명령 응답 지연 허용 범위 내 |
+
+#### 핵심 설계 포인트
+
+- **`Clock` 인터페이스** (`store` 패키지): `Now() int64` (Unix ms 반환). 실제 구현은 `time.Now().UnixMilli()`, 테스트용은 가짜 시계를 주입해 sleep 없이 만료 검사 가능.
+- **lazy expiry 삽입 위치**: 모든 명령이 `db.Get`을 거치므로 거기서 한 번만 처리하면 됨. 만료된 키는 `Get` 시점에 삭제 후 "키 없음"으로 반환.
+- **active expiry 루프**: 단일 executor goroutine에서 돌기 때문에 한 번의 샘플링에 시간 예산(예: 25ms)을 두고 초과하면 다음 tick으로 넘겨야 한다.
+- **`SET EX/PX/NX/XX`**: 현재 `set` arity가 3(고정)이므로 -3으로 완화하고, 옵션 파싱 추가. `NX`는 키 없을 때만 설정, `XX`는 키 있을 때만 설정, `GET` 옵션은 Phase 3 범위 제외.
 
 ### 구현 메모
 
