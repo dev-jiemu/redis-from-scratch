@@ -61,11 +61,11 @@ var table = map[string]*command{
 	"sismember": {"sismember", 3, sismember},
 	"sinter":    {"sinter", -2, sinter},
 	// ZSet
-	"zadd":         {"zadd", -4, zadd},
-	"zscore":       {"zscore", 3, zscore},
-	"zrange":       {"zrange", 4, zrange},
-	"zrangebyscore": {"zrangebyscore", 4, zrangebyscore},
-	"zrem":         {"zrem", -3, zrem},
+	"zadd":          {"zadd", -4, zadd},
+	"zscore":        {"zscore", 3, zscore},
+	"zrange":        {"zrange", -4, zrange},
+	"zrangebyscore": {"zrangebyscore", -4, zrangebyscore},
+	"zrem":          {"zrem", -3, zrem},
 }
 
 // Dispatcher looks up a command and runs it against a DB. It implements

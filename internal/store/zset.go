@@ -265,9 +265,15 @@ func (z *ZSet) Len() int {
 	return len(z.dict)
 }
 
-// RangeByRank returns members at 0-indexed [start, stop] (negative = from
+// ZEntry is one member with its score.
+type ZEntry struct {
+	Member string
+	Score  float64
+}
+
+// RangeByRank returns entries at 0-indexed [start, stop] (negative = from
 // end). Returns nil when the range is empty.
-func (z *ZSet) RangeByRank(start, stop int64) []string {
+func (z *ZSet) RangeByRank(start, stop int64) []ZEntry {
 	n := z.sl.len
 	if start < 0 {
 		start += n
@@ -289,24 +295,24 @@ func (z *ZSet) RangeByRank(start, stop int64) []string {
 		return nil
 	}
 	count := int(stop - start + 1)
-	result := make([]string, 0, count)
+	result := make([]ZEntry, 0, count)
 	for x != nil && len(result) < count {
-		result = append(result, x.member)
+		result = append(result, ZEntry{x.member, x.score})
 		x = x.levels[0].forward
 	}
 	return result
 }
 
-// RangeByScore returns members with scores in [min, max] (use minEx/maxEx for
+// RangeByScore returns entries with scores in [min, max] (use minEx/maxEx for
 // exclusive bounds). Returns nil when the range produces no results.
-func (z *ZSet) RangeByScore(rs rangeSpec) []string {
+func (z *ZSet) RangeByScore(rs rangeSpec) []ZEntry {
 	x := z.sl.getFirstInScoreRange(rs)
 	if x == nil {
 		return nil
 	}
-	var result []string
+	var result []ZEntry
 	for x != nil && rs.inMax(x.score) {
-		result = append(result, x.member)
+		result = append(result, ZEntry{x.member, x.score})
 		x = x.levels[0].forward
 	}
 	return result

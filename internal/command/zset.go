@@ -23,17 +23,49 @@ func getZSet(db *store.DB, key string) (obj *store.Object, errv *protocol.Value)
 	return obj, nil
 }
 
-// formatScore converts a score float to its string representation as Redis
-// does (%.17g equivalent).
-func formatScore(s float64) []byte {
+// formatScore renders a score the way Redis does: integer-valued scores that
+// fit in an int64 print as integers; others use the shortest round-trip
+// digits, plain unless the exponent is far from zero (Redis's fpconv rules).
+func formatScore(f float64) []byte {
 	switch {
-	case math.IsInf(s, 1):
+	case math.IsInf(f, 1):
 		return []byte("inf")
-	case math.IsInf(s, -1):
+	case math.IsInf(f, -1):
 		return []byte("-inf")
-	default:
-		return []byte(strconv.FormatFloat(s, 'g', 17, 64))
+	case f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63:
+		return strconv.AppendInt(nil, int64(f), 10)
 	}
+	// 'e' with precision -1 gives the shortest digits as "d.ddde±XX".
+	e := strconv.FormatFloat(math.Abs(f), 'e', -1, 64)
+	mant, expStr, _ := strings.Cut(e, "e")
+	digits := strings.Replace(mant, ".", "", 1)
+	exp, _ := strconv.Atoi(expStr)
+	k := exp - (len(digits) - 1) // value = digits * 10^k
+	var out string
+	switch {
+	case k >= 0 && exp < len(digits)+7:
+		out = digits + strings.Repeat("0", k)
+	case k < 0 && (k > -7 || exp > -4 && exp < 4):
+		if exp < 0 {
+			out = "0." + strings.Repeat("0", -exp-1) + digits
+		} else {
+			out = digits[:exp+1] + "." + digits[exp+1:]
+		}
+	default:
+		out = digits[:1]
+		if len(digits) > 1 {
+			out += "." + digits[1:]
+		}
+		sign := "+"
+		if exp < 0 {
+			sign = "-"
+		}
+		out += "e" + sign + strconv.Itoa(int(math.Abs(float64(exp))))
+	}
+	if f < 0 {
+		out = "-" + out
+	}
+	return []byte(out)
 }
 
 // parseScoreBound parses a ZRANGEBYSCORE bound (supports "-inf", "+inf",
@@ -51,13 +83,26 @@ func parseScoreBound(b []byte) (score float64, exclusive bool, err error) {
 		return math.Inf(1), exclusive, nil
 	}
 	score, err = strconv.ParseFloat(string(b), 64)
+	if err == nil && math.IsNaN(score) {
+		err = strconv.ErrSyntax
+	}
 	return
 }
 
+// zadd validates every score before changing anything, so a bad argument
+// never leaves a partially applied command behind.
 func zadd(db *store.DB, args [][]byte) protocol.Value {
 	pairs := args[2:]
 	if len(pairs)%2 != 0 {
-		return wrongArity("zadd")
+		return errSyntax()
+	}
+	scores := make([]float64, 0, len(pairs)/2)
+	for i := 0; i < len(pairs); i += 2 {
+		score, err := strconv.ParseFloat(string(pairs[i]), 64)
+		if err != nil || math.IsNaN(score) {
+			return errNotFloat()
+		}
+		scores = append(scores, score)
 	}
 	key := string(args[1])
 	obj, errv := getZSet(db, key)
@@ -71,12 +116,8 @@ func zadd(db *store.DB, args [][]byte) protocol.Value {
 		z = store.NewZSetValue()
 	}
 	var added int64
-	for i := 0; i < len(pairs); i += 2 {
-		score, err := strconv.ParseFloat(string(pairs[i]), 64)
-		if err != nil || math.IsNaN(score) {
-			return errNotFloat()
-		}
-		if z.Add(score, string(pairs[i+1])) {
+	for i, score := range scores {
+		if z.Add(score, string(pairs[2*i+1])) {
 			added++
 		}
 	}
@@ -101,7 +142,33 @@ func zscore(db *store.DB, args [][]byte) protocol.Value {
 	return bulk(formatScore(s))
 }
 
+// entriesReply builds the reply for a range query; WITHSCORES interleaves
+// each member with its score.
+func entriesReply(entries []store.ZEntry, withScores bool) protocol.Value {
+	n := len(entries)
+	if withScores {
+		n *= 2
+	}
+	elems := make([]protocol.Value, 0, n)
+	for _, e := range entries {
+		elems = append(elems, bulk([]byte(e.Member)))
+		if withScores {
+			elems = append(elems, bulk(formatScore(e.Score)))
+		}
+	}
+	return protocol.Value{Kind: protocol.Array, Array: elems}
+}
+
+// zrange supports rank ranges and WITHSCORES only (no BYSCORE/REV/LIMIT).
 func zrange(db *store.DB, args [][]byte) protocol.Value {
+	var withScores bool
+	switch {
+	case len(args) == 4:
+	case len(args) == 5 && strings.EqualFold(string(args[4]), "withscores"):
+		withScores = true
+	default:
+		return errSyntax()
+	}
 	start, err := strconv.ParseInt(string(args[2]), 10, 64)
 	if err != nil {
 		return errNotInteger()
@@ -115,39 +182,57 @@ func zrange(db *store.DB, args [][]byte) protocol.Value {
 		return *errv
 	}
 	if obj == nil {
-		return protocol.Value{Kind: protocol.Array, Array: []protocol.Value{}}
+		return entriesReply(nil, withScores)
 	}
-	members := obj.ZSet.RangeByRank(start, stop)
-	elems := make([]protocol.Value, len(members))
-	for i, m := range members {
-		elems[i] = bulk([]byte(m))
-	}
-	return protocol.Value{Kind: protocol.Array, Array: elems}
+	return entriesReply(obj.ZSet.RangeByRank(start, stop), withScores)
 }
 
+// zrangebyscore supports WITHSCORES and LIMIT offset count, in any order.
 func zrangebyscore(db *store.DB, args [][]byte) protocol.Value {
+	var withScores bool
+	offset, count := int64(0), int64(-1)
+	for i := 4; i < len(args); i++ {
+		switch {
+		case strings.EqualFold(string(args[i]), "withscores"):
+			withScores = true
+		case strings.EqualFold(string(args[i]), "limit") && i+2 < len(args):
+			var err1, err2 error
+			offset, err1 = strconv.ParseInt(string(args[i+1]), 10, 64)
+			count, err2 = strconv.ParseInt(string(args[i+2]), 10, 64)
+			if err1 != nil || err2 != nil {
+				return errNotInteger()
+			}
+			i += 2
+		default:
+			return errSyntax()
+		}
+	}
 	minScore, minEx, err := parseScoreBound(args[2])
 	if err != nil {
-		return errNotFloat()
+		return errNotFloatRange()
 	}
 	maxScore, maxEx, err := parseScoreBound(args[3])
 	if err != nil {
-		return errNotFloat()
+		return errNotFloatRange()
 	}
 	obj, errv := getZSet(db, string(args[1]))
 	if errv != nil {
 		return *errv
 	}
 	if obj == nil {
-		return protocol.Value{Kind: protocol.Array, Array: []protocol.Value{}}
+		return entriesReply(nil, withScores)
 	}
 	rs := store.NewRangeSpec(minScore, maxScore, minEx, maxEx)
-	members := obj.ZSet.RangeByScore(rs)
-	elems := make([]protocol.Value, len(members))
-	for i, m := range members {
-		elems[i] = bulk([]byte(m))
+	entries := obj.ZSet.RangeByScore(rs)
+	// A negative offset yields an empty reply; a negative count means "to the end".
+	if offset < 0 || offset >= int64(len(entries)) {
+		return entriesReply(nil, withScores)
 	}
-	return protocol.Value{Kind: protocol.Array, Array: elems}
+	entries = entries[offset:]
+	if count >= 0 && count < int64(len(entries)) {
+		entries = entries[:count]
+	}
+	return entriesReply(entries, withScores)
 }
 
 func zrem(db *store.DB, args [][]byte) protocol.Value {
@@ -173,4 +258,12 @@ func zrem(db *store.DB, args [][]byte) protocol.Value {
 
 func errNotFloat() protocol.Value {
 	return errReply("value is not a valid float")
+}
+
+func errNotFloatRange() protocol.Value {
+	return errReply("min or max is not a float")
+}
+
+func errSyntax() protocol.Value {
+	return errReply("syntax error")
 }
