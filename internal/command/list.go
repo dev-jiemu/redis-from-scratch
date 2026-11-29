@@ -48,7 +48,7 @@ func push(db *store.DB, args [][]byte, left bool) protocol.Value {
 	} else {
 		next = append(cur, vals...)
 	}
-	db.Set(key, store.NewList(next))
+	db.Replace(key, store.NewList(next))
 	return integer(int64(len(next)))
 }
 
@@ -156,7 +156,7 @@ func pop(db *store.DB, args [][]byte, left bool) protocol.Value {
 	if len(rest) == 0 {
 		db.Delete(key)
 	} else if n > 0 {
-		db.Set(key, store.NewList(rest))
+		db.Replace(key, store.NewList(rest))
 	}
 
 	if hasCount {

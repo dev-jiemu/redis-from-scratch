@@ -167,7 +167,7 @@ func incrBy(db *store.DB, key string, delta int64) protocol.Value {
 		return errOverflow()
 	}
 	result := cur + delta
-	db.Set(key, store.NewString(strconv.AppendInt(nil, result, 10)))
+	db.Replace(key, store.NewString(strconv.AppendInt(nil, result, 10)))
 	return integer(result)
 }
 
@@ -183,7 +183,7 @@ func cmdAppend(db *store.DB, args [][]byte) protocol.Value {
 	newVal := make([]byte, len(base)+len(args[2]))
 	copy(newVal, base)
 	copy(newVal[len(base):], args[2])
-	db.Set(key, store.NewString(newVal))
+	db.Replace(key, store.NewString(newVal))
 	return integer(int64(len(newVal)))
 }
 

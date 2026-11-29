@@ -21,10 +21,10 @@ type Object struct {
 	Str []byte // TypeString
 	// List must never be modified in place either; replace it with a new
 	// slice (or a re-slice of the old one) instead. Elements are immutable.
-	List [][]byte          // TypeList
-	Hash map[string][]byte // TypeHash
+	List [][]byte            // TypeList
+	Hash map[string][]byte   // TypeHash
 	Set  map[string]struct{} // TypeSet
-	ZSet *ZSet              // TypeZSet
+	ZSet *ZSet               // TypeZSet
 }
 
 // NewString returns a string Object that owns s.
@@ -56,10 +56,14 @@ func NewZSet(z *ZSet) *Object {
 // runs every command on a single executor goroutine, so it needs no locking.
 type DB struct {
 	data map[string]*Object
+	// expires maps a key to its absolute expiry time in Unix milliseconds.
+	// Only keys that exist in data and have a TTL appear here. Nothing reads
+	// the clock yet, so no key expires until lazy expiry is added.
+	expires map[string]int64
 }
 
 func New() *DB {
-	return &DB{data: make(map[string]*Object)}
+	return &DB{data: make(map[string]*Object), expires: make(map[string]int64)}
 }
 
 // Get returns the object stored at key.
@@ -68,8 +72,17 @@ func (db *DB) Get(key string) (*Object, bool) {
 	return obj, ok
 }
 
-// Set stores obj at key, replacing any existing value.
+// Set stores obj at key with SET semantics: it replaces any existing value and
+// discards the key's TTL.
 func (db *DB) Set(key string, obj *Object) {
+	db.data[key] = obj
+	delete(db.expires, key)
+}
+
+// Replace stores obj at key but keeps the key's TTL. Commands that modify an
+// existing value (INCR, APPEND, LPUSH, LPOP, ...) use it, as Redis keeps the
+// TTL across such writes.
+func (db *DB) Replace(key string, obj *Object) {
 	db.data[key] = obj
 }
 
@@ -77,6 +90,7 @@ func (db *DB) Set(key string, obj *Object) {
 func (db *DB) Delete(key string) bool {
 	_, ok := db.data[key]
 	delete(db.data, key)
+	delete(db.expires, key)
 	return ok
 }
 
@@ -88,4 +102,27 @@ func (db *DB) Exists(key string) bool {
 // Len returns the number of keys.
 func (db *DB) Len() int {
 	return len(db.data)
+}
+
+// SetExpire sets the absolute expiry time (Unix ms) of key. It reports false,
+// leaving nothing behind, when the key does not exist.
+func (db *DB) SetExpire(key string, atMs int64) bool {
+	if _, ok := db.data[key]; !ok {
+		return false
+	}
+	db.expires[key] = atMs
+	return true
+}
+
+// ExpireAt returns the expiry time (Unix ms) of key and whether it has one.
+func (db *DB) ExpireAt(key string) (int64, bool) {
+	at, ok := db.expires[key]
+	return at, ok
+}
+
+// Persist removes the TTL of key and reports whether it had one.
+func (db *DB) Persist(key string) bool {
+	_, ok := db.expires[key]
+	delete(db.expires, key)
+	return ok
 }

@@ -85,7 +85,7 @@ make bench   # go test -bench=. -benchmem ./...
 
 | # | 작업 | 완료 기준 |
 |---|------|-----------|
-| 3-1 | `store.DB`에 `expires map[string]int64` 추가 (만료 시각, Unix ms) | — |
+| 3-1 | ✅ `store.DB`에 `expires map[string]int64` 추가 (만료 시각, Unix ms) | — |
 | 3-2 | `EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` — 키에 만료 시각 설정 | 반환값 (0: 키 없음, 1: 설정됨) |
 | 3-3 | `TTL/PTTL` — 남은 시간 반환 (-1: TTL 없음, -2: 키 없음) | Redis 규격 일치 |
 | 3-4 | `PERSIST` — TTL 제거 | 반환값 (0: TTL 없었음, 1: 제거됨) |
@@ -94,11 +94,16 @@ make bench   # go test -bench=. -benchmem ./...
 | 3-7 | **Periodic active expiry**: 100ms 주기, 샘플 20개, 25% 초과 시 반복 | 접근 없는 만료 키가 일정 시간 후 메모리에서 제거 |
 | 3-8 | active expiry 시간 상한 — executor를 독점하지 않도록 | 만료 키 100만 개 상황에서 명령 응답 지연 허용 범위 내 |
 
+#### 3-1 구현 메모
+
+- `DB`에 `SetExpire(key, atMs)`(키가 없으면 false), `ExpireAt(key)`, `Persist(key)`를 추가했다(`internal/store/db.go`). 아직 시계를 읽는 곳이 없어 **어떤 키도 만료되지 않는다**(lazy expiry는 3-6).
+- `expires`에는 `data`에 있는 키만 들어간다: 없는 키에 `SetExpire`하면 아무것도 남기지 않고, `Delete`/`Set`이 항목을 지워 같은 이름으로 다시 만든 키가 옛 TTL을 물려받지 않는다.
+
 #### 핵심 설계 포인트
 
 - **`Clock` 인터페이스** (`store` 패키지): `Now() int64` (Unix ms 반환). 실제 구현은 `time.Now().UnixMilli()`, 테스트용은 가짜 시계를 주입해 sleep 없이 만료 검사 가능.
 - **lazy expiry 삽입 위치**: 키 접근은 `store.DB`의 `Get/Exists/Delete/Set`뿐이다(명령 코드는 `db.data`를 직접 보지 않음). `EXISTS`/`SETNX`는 `db.Exists`를 쓰므로 `Get`뿐 아니라 `Exists`에도 같은 검사가 필요하다. 만료된 키는 `Get` 시점에 삭제 후 "키 없음"으로 반환.
-- **`db.Set`의 의미 분리**: `SET`은 TTL을 지워야 하지만 `LPUSH`/`LPOP`/`INCR`/`APPEND`는 새 `Object`로 교체할 뿐 TTL을 유지해야 하는데, 지금은 모두 `db.Set`을 쓴다(`dispatcher.go`, `list.go`). 값 교체용과 `SET`용을 나눠야 한다. `HSET`/`SADD`/`ZADD`는 기존 컬렉션을 제자리 수정하므로 영향이 없다. 만료된 키는 `Get` 시점에 삭제 후 "키 없음"으로 반환.
+- **`db.Set` / `db.Replace` (3-1에서 분리 완료)**: `Set`은 `SET` 의미로 값을 바꾸고 TTL을 지운다(`SET`/`MSET`/키 신규 생성). `Replace`는 값만 바꾸고 TTL을 유지한다(`INCR`/`DECR`/`APPEND`/`LPUSH`/`RPUSH`/`LPOP`/`RPOP`). `Delete`는 TTL도 지운다. 컬렉션 명령(`HSET`/`SADD`/`ZADD`)은 기존 컬렉션을 제자리 수정하므로 TTL에 영향이 없다. 어느 명령이 TTL을 유지·제거하는지는 `internal/command/ttl_keep_test.go`가 DB에 TTL을 직접 심어 검증한다(`EXPIRE` 명령은 3-2에서 추가).
 - **active expiry 루프**: `Server.execute()`(`internal/network/server.go`)는 `reqs` 채널만 받는 `for range` 루프라 주기 작업을 끼울 자리가 없다. `select`에 `time.Ticker` case를 추가하는 등의 결정이 필요하다(DB는 락이 없어 다른 goroutine에서 건드리면 안 됨). 단일 executor goroutine에서 돌기 때문에 한 번의 샘플링에 시간 예산(예: 25ms)을 두고 초과하면 다음 tick으로 넘겨야 한다.
 - **`SET EX/PX/NX/XX`**: 현재 `set` arity가 3(고정)이므로 -3으로 완화하고, 옵션 파싱 추가. `NX`는 키 없을 때만 설정, `XX`는 키 있을 때만 설정, `GET` 옵션은 Phase 3 범위 제외.
 
