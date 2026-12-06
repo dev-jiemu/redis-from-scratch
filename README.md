@@ -40,7 +40,9 @@ make bench   # go test -bench=. -benchmem ./...
 | 2-4 | Set (`SADD/SREM/SMEMBERS/SISMEMBER/SINTER`), WRONGTYPE | ✅ 완료 |
 | 2-5 | ZSet (`ZADD/ZSCORE/ZRANGE/ZRANGEBYSCORE/ZREM`), Skip List + dict 이중 구조 | ✅ 완료 |
 | 3 | TTL / Expiry (`EXPIRE` 계열, `TTL/PTTL`, `PERSIST`, `SET EX/PX/NX/XX`, lazy + active expiry) | ✅ 완료 |
-| 4 ~ 7 | RDB/AOF, 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
+| 4-1 | AOF: 쓰기 명령 RESP append, 시작 시 재생 | ✅ 완료 |
+| 4-2 ~ 4-9 | `appendfsync` 정책, 손상 파일 처리, TTL 절대 시각, rewrite, RDB | ⏳ 예정 |
+| 5 ~ 7 | 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
 
 ### Phase 1 완료 기준 검증 결과 (2026-11-01, redis-server 8.10.3 대조)
 
@@ -78,7 +80,7 @@ make bench   # go test -bench=. -benchmem ./...
 - **실제 Redis 대조 (2026-11-29, redis-server 8.10.3)**: Hash/Set/ZSet과 타입 충돌·arity·옵션 에러·점수 표기를 포함한 명령 83개를 우리 서버와 실제 `redis-server`에 보내 응답 비교: **전부 일치**. 순서가 비결정적인 `HGETALL`/`SMEMBERS`/`SINTER`는 정렬해서 비교했다.
 - `HGETALL`/`SMEMBERS`/`SINTER` 반환 순서는 Go 맵 순서에 따라 비결정적 (Phase 7의 listpack/intset 도입 전까지 유지).
 
-### 다음에 이어서 할 작업: Phase 3 — TTL / Expiry
+### Phase 3 — TTL / Expiry (완료)
 
 구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 3 참고.
 
@@ -161,6 +163,24 @@ make bench   # go test -bench=. -benchmem ./...
 - **`db.Set` / `db.Replace` (3-1에서 분리 완료)**: `Set`은 `SET` 의미로 값을 바꾸고 TTL을 지운다(`SET`/`MSET`/키 신규 생성). `Replace`는 값만 바꾸고 TTL을 유지한다(`INCR`/`DECR`/`APPEND`/`LPUSH`/`RPUSH`/`LPOP`/`RPOP`). `Delete`는 TTL도 지운다. 컬렉션 명령(`HSET`/`SADD`/`ZADD`)은 기존 컬렉션을 제자리 수정하므로 TTL에 영향이 없다. 어느 명령이 TTL을 유지·제거하는지는 `internal/command/ttl_keep_test.go`가 DB에 TTL을 직접 심어 검증한다(`EXPIRE` 명령은 3-2에서 추가).
 - **active expiry 루프**: `Server.execute()`(`internal/network/server.go`)는 `reqs` 채널만 받는 `for range` 루프라 주기 작업을 끼울 자리가 없다. `select`에 `time.Ticker` case를 추가하는 등의 결정이 필요하다(DB는 락이 없어 다른 goroutine에서 건드리면 안 됨). 단일 executor goroutine에서 돌기 때문에 한 번의 샘플링에 시간 예산(예: 25ms)을 두고 초과하면 다음 tick으로 넘겨야 한다.
 - **`SET EX/PX/NX/XX`**: 현재 `set` arity가 3(고정)이므로 -3으로 완화하고, 옵션 파싱 추가. `NX`는 키 없을 때만 설정, `XX`는 키 있을 때만 설정, `GET` 옵션은 Phase 3 범위 제외.
+
+### 다음에 이어서 할 작업: Phase 4-A — AOF
+
+구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) → 4-3 말단 손상 처리 → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 → 4-5 `BGREWRITEAOF`.
+
+#### 4-1 구현 메모
+
+- **사용법**: `go run ./cmd/server -aof appendonly.aof`. 기본값은 빈 문자열이라 영속성이 꺼져 있다(Redis `appendonly no`). 시작 시 파일이 있으면 재생하고(`aof: replayed N commands`), 이후 쓰기 명령을 이어서 append한다.
+- **파일 형식 (`internal/persist/aof.go`)**: 클라이언트가 보낸 것과 같은 RESP 배열을 그대로 붙인다. `persist.Load(path, apply)`가 `protocol.Parse`로 순서대로 읽어 콜백에 넘긴다. `persist`는 `command`를 import하지 않고(레이어 방향 유지) 콜백으로 재생한다.
+- **무엇을 기록하나**: 명령 테이블의 `write` 플래그가 있고, 에러가 아니며, **실제로 데이터가 바뀐 명령만**. `store.DB`의 변경 카운터 `dirty`를 명령 전후로 비교한다(`Dispatcher.Handle`). `Set/Replace/Delete(있던 키)/SetExpire/Persist(TTL 있던 키)`가 올리고, 맵을 직접 수정하는 `HSET/HDEL/SADD/SREM/ZADD/ZREM`은 `db.MarkDirty()`를 호출한다. 그래서 `SET NX` 실패, 없는 키 `DEL`, 이미 있는 원소 `SADD`, 같은 점수 `ZADD`, `LPOP k 0`은 파일에 남지 않는다. `HSET`은 Redis처럼 같은 값을 다시 써도 변경으로 센다. lazy/active expiry는 변경으로 세지 않는다.
+- **기록 시점**: 명령 실행 직후 응답 전에 `write(2)` 한 번(`O_APPEND`). 쓰기에 실패하면 `-ERR failed to write the append only file`을 응답한다(⚠️ 이때 메모리에는 이미 반영돼 있다. Redis는 정책에 따라 종료하거나 재시도하며 이 부분은 다르다).
+- **재생 중에는 로그를 붙이지 않는다**: `main.go`의 `openAOF`가 재생을 끝낸 뒤에 `SetLogger`를 호출한다. 재시작을 반복해도 파일이 커지지 않는다.
+- **알려진 한계 (이후 작업에서 해소)**:
+  - ⚠️ **TTL이 틀린다 (4-4)**: `EXPIRE`/`PEXPIRE`/`SET ... EX|PX`는 상대 시각 원문 그대로 기록돼 재시작 후 TTL이 재시작 시각부터 다시 시작한다. 값은 정확하다. 만료로 지워진 키의 `DEL`도 기록하지 않는다.
+  - **fsync 없음 (4-2)**: 프로세스 `kill -9`는 견디지만(OS 버퍼에 이미 있음) 기계 전체가 죽으면 최근 명령을 잃을 수 있다.
+  - **손상 파일 (4-3)**: 잘린 명령이나 깨진 바이트가 있으면 손상 앞까지 적용하고 시작을 중단한다(`log.Fatalf`).
+  - **재생은 파일 전체를 메모리에 읽는다**, 파일은 계속 커진다(rewrite는 4-5).
+- **검증**: 단위 테스트(`internal/command/aof_test.go`: 기록 기준 53개 케이스, 모든 타입의 쓰기 → 파일 → 다른 DB에 재생해 읽기 결과 비교; `internal/persist/aof_test.go`; `store`의 dirty). 실제 프로세스로도 `kill -9` 후 재시작해 String/List/Hash/Set/ZSet 복원과 재시작 후 쓰기 이어붙임을 확인했다.
 
 ### 구현 메모
 

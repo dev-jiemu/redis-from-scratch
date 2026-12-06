@@ -376,3 +376,53 @@ func TestDB_ActiveExpireCycle_MillionKeysLatency(t *testing.T) {
 		t.Errorf("worst cycle %v exceeds budget %v by too much", worst, budget)
 	}
 }
+
+func TestDB_Dirty(t *testing.T) {
+	clock := &fakeClock{now: 0}
+	db := NewWithClock(clock)
+	obj := NewString([]byte("v"))
+	tests := []struct {
+		name  string
+		do    func()
+		dirty bool
+	}{
+		{"Set", func() { db.Set("k", obj) }, true},
+		{"Replace", func() { db.Replace("k", obj) }, true},
+		{"SetExpire on existing key", func() { db.SetExpire("k", 5000) }, true},
+		{"SetExpire on missing key", func() { db.SetExpire("nope", 5000) }, false},
+		{"Persist with TTL", func() { db.Persist("k") }, true},
+		{"Persist without TTL", func() { db.Persist("k") }, false},
+		{"MarkDirty", func() { db.MarkDirty() }, true},
+		{"reads", func() { db.Get("k"); db.Exists("k"); db.ExpireAt("k"); db.Len() }, false},
+		{"Delete missing key", func() { db.Delete("nope") }, false},
+		{"Delete existing key", func() { db.Delete("k") }, true},
+	}
+	for _, tt := range tests {
+		before := db.Dirty()
+		tt.do()
+		if got := db.Dirty() != before; got != tt.dirty {
+			t.Errorf("%s: dirty changed = %v, want %v", tt.name, got, tt.dirty)
+		}
+	}
+}
+
+// 만료는 사용자가 한 변경이 아니므로 dirty에 잡히지 않는다.
+func TestDB_ExpiryIsNotDirty(t *testing.T) {
+	clock := &fakeClock{now: 0}
+	db := NewWithClock(clock)
+	db.Set("a", NewString([]byte("v")))
+	db.SetExpire("a", 1000)
+	db.Set("b", NewString([]byte("v")))
+	db.SetExpire("b", 1000)
+	clock.now = 2000
+
+	before := db.Dirty()
+	db.Get("a")             // lazy expiry
+	db.ActiveExpireCycle(0) // active expiry
+	if db.Len() != 0 {
+		t.Fatalf("Len = %d, want both keys expired", db.Len())
+	}
+	if db.Dirty() != before {
+		t.Errorf("expiry changed dirty by %d, want 0", db.Dirty()-before)
+	}
+}

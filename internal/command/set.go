@@ -41,6 +41,8 @@ func sadd(db *store.DB, args [][]byte) protocol.Value {
 	}
 	if obj == nil {
 		db.Set(key, store.NewSet(s))
+	} else if added > 0 {
+		db.MarkDirty()
 	}
 	return integer(added)
 }
@@ -61,6 +63,9 @@ func srem(db *store.DB, args [][]byte) protocol.Value {
 			delete(obj.Set, m)
 			removed++
 		}
+	}
+	if removed > 0 {
+		db.MarkDirty()
 	}
 	if len(obj.Set) == 0 {
 		db.Delete(key)

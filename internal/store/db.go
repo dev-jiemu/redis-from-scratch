@@ -73,6 +73,11 @@ type DB struct {
 	// that looks a key up first drops it if its time has passed (lazy expiry).
 	expires map[string]int64
 	clock   Clock
+	// dirty counts changes made to the keyspace. The dispatcher compares it
+	// before and after a write command to learn whether the command really
+	// changed anything (and so belongs in the AOF). Lazy and active expiry do
+	// not count.
+	dirty uint64
 }
 
 func New() *DB {
@@ -112,6 +117,7 @@ func (db *DB) Get(key string) (*Object, bool) {
 // Set stores obj at key with SET semantics: it replaces any existing value and
 // discards the key's TTL.
 func (db *DB) Set(key string, obj *Object) {
+	db.dirty++
 	db.data[key] = obj
 	delete(db.expires, key)
 }
@@ -121,6 +127,7 @@ func (db *DB) Set(key string, obj *Object) {
 // TTL across such writes.
 func (db *DB) Replace(key string, obj *Object) {
 	db.expireIfNeeded(key)
+	db.dirty++
 	db.data[key] = obj
 }
 
@@ -130,6 +137,9 @@ func (db *DB) Delete(key string) bool {
 	_, ok := db.data[key]
 	delete(db.data, key)
 	delete(db.expires, key)
+	if ok {
+		db.dirty++
+	}
 	return ok
 }
 
@@ -152,6 +162,7 @@ func (db *DB) SetExpire(key string, atMs int64) bool {
 		return false
 	}
 	db.expires[key] = atMs
+	db.dirty++
 	return true
 }
 
@@ -167,7 +178,21 @@ func (db *DB) Persist(key string) bool {
 	db.expireIfNeeded(key)
 	_, ok := db.expires[key]
 	delete(db.expires, key)
+	if ok {
+		db.dirty++
+	}
 	return ok
+}
+
+// Dirty returns the number of changes made so far; see the dirty field.
+func (db *DB) Dirty() uint64 {
+	return db.dirty
+}
+
+// MarkDirty records a change made to a value in place. Commands that edit a
+// hash, set or sorted set without going through Set or Replace must call it.
+func (db *DB) MarkDirty() {
+	db.dirty++
 }
 
 const (

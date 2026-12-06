@@ -116,13 +116,21 @@ func zadd(db *store.DB, args [][]byte) protocol.Value {
 		z = store.NewZSetValue()
 	}
 	var added int64
+	var changed bool
 	for i, score := range scores {
-		if z.Add(score, string(pairs[2*i+1])) {
+		member := string(pairs[2*i+1])
+		// Add reports only new members, but a new score is a change too.
+		if old, exists := z.Score(member); !exists || old != score {
+			changed = true
+		}
+		if z.Add(score, member) {
 			added++
 		}
 	}
 	if obj == nil {
 		db.Set(key, store.NewZSet(z))
+	} else if changed {
+		db.MarkDirty()
 	}
 	return integer(added)
 }
@@ -249,6 +257,9 @@ func zrem(db *store.DB, args [][]byte) protocol.Value {
 		if obj.ZSet.Remove(string(member)) {
 			removed++
 		}
+	}
+	if removed > 0 {
+		db.MarkDirty()
 	}
 	if obj.ZSet.Len() == 0 {
 		db.Delete(key)

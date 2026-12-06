@@ -10,18 +10,26 @@ import (
 
 	"redis-from-scratch/internal/command"
 	"redis-from-scratch/internal/network"
+	"redis-from-scratch/internal/persist"
+	"redis-from-scratch/internal/protocol"
 	"redis-from-scratch/internal/store"
 )
 
 func main() {
 	addr := flag.String("addr", ":6379", "listen address")
+	aofPath := flag.String("aof", "", "append-only file path (empty disables persistence)")
 	flag.Parse()
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := network.New(command.New(store.New()))
+	dispatcher := command.New(store.New())
+	var aof *persist.AOF
+	if *aofPath != "" {
+		aof = openAOF(dispatcher, *aofPath)
+	}
+	srv := network.New(dispatcher)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -37,4 +45,32 @@ func main() {
 		log.Fatal(err)
 	}
 	<-closed
+	if aof != nil {
+		if err := aof.Close(); err != nil {
+			log.Printf("close aof: %v", err)
+		}
+	}
+}
+
+// openAOF replays the file into d, then makes d append new write commands to
+// it. The logger is attached only after the replay so the replayed commands
+// are not written back into the file.
+func openAOF(d *command.Dispatcher, path string) *persist.AOF {
+	var failed int
+	n, err := persist.Load(path, func(args [][]byte) {
+		if d.Handle(args).Kind == protocol.Error {
+			failed++
+		}
+	})
+	if err != nil {
+		log.Fatalf("load %s: %v", path, err)
+	}
+	log.Printf("aof: replayed %d commands from %s (%d error replies)", n, path, failed)
+
+	aof, err := persist.OpenAOF(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	d.SetLogger(aof)
+	return aof
 }

@@ -45,6 +45,10 @@ func hset(db *store.DB, args [][]byte) protocol.Value {
 	}
 	if obj == nil {
 		db.Set(key, store.NewHash(h))
+	} else {
+		// Like Redis, HSET on an existing hash counts as a change even when
+		// the values are the same.
+		db.MarkDirty()
 	}
 	return integer(added)
 }
@@ -79,6 +83,9 @@ func hdel(db *store.DB, args [][]byte) protocol.Value {
 			delete(obj.Hash, string(field))
 			deleted++
 		}
+	}
+	if deleted > 0 {
+		db.MarkDirty()
 	}
 	if len(obj.Hash) == 0 {
 		db.Delete(key)

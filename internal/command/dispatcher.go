@@ -1,6 +1,7 @@
 package command
 
 import (
+	"log"
 	"math"
 	"strconv"
 	"strings"
@@ -21,6 +22,9 @@ type command struct {
 	// command name, -N means at least N.
 	arity int
 	run   func(db *store.DB, args [][]byte) protocol.Value
+	// write marks commands that can change the keyspace. Only these are
+	// appended to the AOF, and only when they really changed something.
+	write bool
 }
 
 func (c *command) arityOK(argc int) bool {
@@ -31,56 +35,69 @@ func (c *command) arityOK(argc int) bool {
 }
 
 var table = map[string]*command{
-	"ping":   {"ping", -1, ping},
-	"echo":   {"echo", 2, echo},
-	"get":    {"get", 2, get},
-	"set":    {"set", -3, set},
-	"del":    {"del", -2, del},
-	"exists": {"exists", -2, exists},
-	"incr":   {"incr", 2, incr},
-	"decr":   {"decr", 2, decr},
-	"append": {"append", 3, cmdAppend},
-	"mget":   {"mget", -2, mget},
-	"mset":   {"mset", -3, mset},
-	"setnx":  {"setnx", 3, setnx},
-	"lpush":  {"lpush", -3, lpush},
-	"rpush":  {"rpush", -3, rpush},
-	"lpop":   {"lpop", -2, lpop},
-	"rpop":   {"rpop", -2, rpop},
-	"llen":   {"llen", 2, llen},
-	"lrange": {"lrange", 4, lrange},
+	"ping":   {"ping", -1, ping, false},
+	"echo":   {"echo", 2, echo, false},
+	"get":    {"get", 2, get, false},
+	"set":    {"set", -3, set, true},
+	"del":    {"del", -2, del, true},
+	"exists": {"exists", -2, exists, false},
+	"incr":   {"incr", 2, incr, true},
+	"decr":   {"decr", 2, decr, true},
+	"append": {"append", 3, cmdAppend, true},
+	"mget":   {"mget", -2, mget, false},
+	"mset":   {"mset", -3, mset, true},
+	"setnx":  {"setnx", 3, setnx, true},
+	"lpush":  {"lpush", -3, lpush, true},
+	"rpush":  {"rpush", -3, rpush, true},
+	"lpop":   {"lpop", -2, lpop, true},
+	"rpop":   {"rpop", -2, rpop, true},
+	"llen":   {"llen", 2, llen, false},
+	"lrange": {"lrange", 4, lrange, false},
 	// Hash
-	"hset":    {"hset", -4, hset},
-	"hget":    {"hget", 3, hget},
-	"hdel":    {"hdel", -3, hdel},
-	"hgetall": {"hgetall", 2, hgetall},
-	"hlen":    {"hlen", 2, hlen},
+	"hset":    {"hset", -4, hset, true},
+	"hget":    {"hget", 3, hget, false},
+	"hdel":    {"hdel", -3, hdel, true},
+	"hgetall": {"hgetall", 2, hgetall, false},
+	"hlen":    {"hlen", 2, hlen, false},
 	// Set
-	"sadd":      {"sadd", -3, sadd},
-	"srem":      {"srem", -3, srem},
-	"smembers":  {"smembers", 2, smembers},
-	"sismember": {"sismember", 3, sismember},
-	"sinter":    {"sinter", -2, sinter},
+	"sadd":      {"sadd", -3, sadd, true},
+	"srem":      {"srem", -3, srem, true},
+	"smembers":  {"smembers", 2, smembers, false},
+	"sismember": {"sismember", 3, sismember, false},
+	"sinter":    {"sinter", -2, sinter, false},
 	// TTL
-	"expire":    {"expire", -3, expire},
-	"pexpire":   {"pexpire", -3, pexpire},
-	"expireat":  {"expireat", -3, expireat},
-	"pexpireat": {"pexpireat", -3, pexpireat},
-	"ttl":       {"ttl", 2, ttl},
-	"pttl":      {"pttl", 2, pttl},
-	"persist":   {"persist", 2, persist},
+	"expire":    {"expire", -3, expire, true},
+	"pexpire":   {"pexpire", -3, pexpire, true},
+	"expireat":  {"expireat", -3, expireat, true},
+	"pexpireat": {"pexpireat", -3, pexpireat, true},
+	"ttl":       {"ttl", 2, ttl, false},
+	"pttl":      {"pttl", 2, pttl, false},
+	"persist":   {"persist", 2, persist, true},
 	// ZSet
-	"zadd":          {"zadd", -4, zadd},
-	"zscore":        {"zscore", 3, zscore},
-	"zrange":        {"zrange", -4, zrange},
-	"zrangebyscore": {"zrangebyscore", -4, zrangebyscore},
-	"zrem":          {"zrem", -3, zrem},
+	"zadd":          {"zadd", -4, zadd, true},
+	"zscore":        {"zscore", 3, zscore, false},
+	"zrange":        {"zrange", -4, zrange, false},
+	"zrangebyscore": {"zrangebyscore", -4, zrangebyscore, false},
+	"zrem":          {"zrem", -3, zrem, true},
 }
 
 // Dispatcher looks up a command and runs it against a DB. It implements
 // network.Handler and is called from the single executor goroutine only.
 type Dispatcher struct {
-	db *store.DB
+	db  *store.DB
+	log Logger
+}
+
+// Logger records write commands for persistence. persist.AOF implements it.
+type Logger interface {
+	Append(args [][]byte) error
+}
+
+// SetLogger makes the dispatcher append every write command that changed the
+// keyspace to l. Attach it after replaying an existing log, or the replay would
+// be written back into the log.
+func (d *Dispatcher) SetLogger(l Logger) {
+	d.log = l
 }
 
 func New(db *store.DB) *Dispatcher {
@@ -109,7 +126,21 @@ func (d *Dispatcher) Handle(args [][]byte) protocol.Value {
 	if !cmd.arityOK(len(args)) {
 		return wrongArity(cmd.name)
 	}
-	return cmd.run(d.db, args)
+	if d.log == nil || !cmd.write {
+		return cmd.run(d.db, args)
+	}
+	before := d.db.Dirty()
+	reply := cmd.run(d.db, args)
+	if reply.Kind == protocol.Error || d.db.Dirty() == before {
+		return reply
+	}
+	// Written before the reply goes out, so a client that got its reply can
+	// count on the command being in the log.
+	if err := d.log.Append(args); err != nil {
+		log.Printf("aof: append %q failed: %v", args[0], err)
+		return errReply("failed to write the append only file")
+	}
+	return reply
 }
 
 func ping(_ *store.DB, args [][]byte) protocol.Value {
