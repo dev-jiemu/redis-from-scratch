@@ -39,7 +39,8 @@ make bench   # go test -bench=. -benchmem ./...
 | 2-3 | Hash (`HSET/HGET/HDEL/HGETALL/HLEN`), WRONGTYPE | ✅ 완료 |
 | 2-4 | Set (`SADD/SREM/SMEMBERS/SISMEMBER/SINTER`), WRONGTYPE | ✅ 완료 |
 | 2-5 | ZSet (`ZADD/ZSCORE/ZRANGE/ZRANGEBYSCORE/ZREM`), Skip List + dict 이중 구조 | ✅ 완료 |
-| 3 ~ 7 | TTL, RDB/AOF, 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
+| 3 | TTL / Expiry (`EXPIRE` 계열, `TTL/PTTL`, `PERSIST`, `SET EX/PX/NX/XX`, lazy + active expiry) | ✅ 완료 |
+| 4 ~ 7 | RDB/AOF, 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
 
 ### Phase 1 완료 기준 검증 결과 (2026-11-01, redis-server 8.10.3 대조)
 
@@ -56,7 +57,7 @@ make bench   # go test -bench=. -benchmem ./...
 
 ### 실제 Redis와의 차이
 
-- `SET key value`만 지원한다. `EX`/`PX`/`NX`/`XX` 옵션이 붙으면 Redis는 `-ERR syntax error`지만 우리는 `-ERR wrong number of arguments`다 (Phase 3에서 해소).
+- `SET`의 `GET`/`EXAT`/`PXAT`/`KEEPTTL` 옵션은 미지원이며 `-ERR syntax error`를 낸다(`EX`/`PX`/`NX`/`XX`는 3-5에서 해소).
 - 알 수 없는 명령의 에러 메시지는 Redis와 같은 형식이다(인자가 없으면 `, with args beginning with:` 생략, 에코하는 입력은 128바이트 제한).
 
 ### 2-2 완료 검증 (2026-11-09, redis-server 8.10.3 대조)
@@ -86,18 +87,72 @@ make bench   # go test -bench=. -benchmem ./...
 | # | 작업 | 완료 기준 |
 |---|------|-----------|
 | 3-1 | ✅ `store.DB`에 `expires map[string]int64` 추가 (만료 시각, Unix ms) | — |
-| 3-2 | `EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` — 키에 만료 시각 설정 | 반환값 (0: 키 없음, 1: 설정됨) |
-| 3-3 | `TTL/PTTL` — 남은 시간 반환 (-1: TTL 없음, -2: 키 없음) | Redis 규격 일치 |
-| 3-4 | `PERSIST` — TTL 제거 | 반환값 (0: TTL 없었음, 1: 제거됨) |
-| 3-5 | `SET key value EX sec \| PX ms \| NX \| XX` 옵션 지원 | Phase 1 "차이" 해소 |
-| 3-6 | **Lazy expiry**: 모든 키 접근 경로에 만료 검사 삽입 (`db.Get` 래핑) | `Clock` 인터페이스 주입으로 sleep 없이 테스트 |
-| 3-7 | **Periodic active expiry**: 100ms 주기, 샘플 20개, 25% 초과 시 반복 | 접근 없는 만료 키가 일정 시간 후 메모리에서 제거 |
-| 3-8 | active expiry 시간 상한 — executor를 독점하지 않도록 | 만료 키 100만 개 상황에서 명령 응답 지연 허용 범위 내 |
+| 3-2 | ✅ `EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT` — 키에 만료 시각 설정 | 반환값 (0: 키 없음, 1: 설정됨) |
+| 3-3 | ✅ `TTL/PTTL` — 남은 시간 반환 (-1: TTL 없음, -2: 키 없음) | Redis 규격 일치 |
+| 3-4 | ✅ `PERSIST` — TTL 제거 | 반환값 (0: TTL 없었음, 1: 제거됨) |
+| 3-5 | ✅ `SET key value EX sec \| PX ms \| NX \| XX` 옵션 지원 | Phase 1 "차이" 해소 |
+| 3-6 | ✅ **Lazy expiry**: 모든 키 접근 경로에 만료 검사 삽입 (`db.Get` 래핑) | `Clock` 인터페이스 주입으로 sleep 없이 테스트 |
+| 3-7 | ✅ **Periodic active expiry**: 100ms 주기, 샘플 20개, 25% 초과 시 반복 | 접근 없는 만료 키가 일정 시간 후 메모리에서 제거 |
+| 3-8 | ✅ active expiry 시간 상한 — executor를 독점하지 않도록 | 만료 키 100만 개 상황에서 명령 응답 지연 허용 범위 내 |
 
 #### 3-1 구현 메모
 
-- `DB`에 `SetExpire(key, atMs)`(키가 없으면 false), `ExpireAt(key)`, `Persist(key)`를 추가했다(`internal/store/db.go`). 아직 시계를 읽는 곳이 없어 **어떤 키도 만료되지 않는다**(lazy expiry는 3-6).
+- `DB`에 `SetExpire(key, atMs)`(키가 없으면 false), `ExpireAt(key)`, `Persist(key)`를 추가했다(`internal/store/db.go`). (만료 검사는 3-6에서 추가됐다.)
 - `expires`에는 `data`에 있는 키만 들어간다: 없는 키에 `SetExpire`하면 아무것도 남기지 않고, `Delete`/`Set`이 항목을 지워 같은 이름으로 다시 만든 키가 옛 TTL을 물려받지 않는다.
+
+#### 3-2 구현 메모
+
+- `internal/command/ttl.go`의 `setExpire` 하나가 4개 명령을 처리한다(단위 1000/1 × 상대/절대). 상대 시각에 현재 시각이 필요해 **`store.Clock`과 `DB.Now()`, `store.NewWithClock`을 3-6보다 먼저 최소 형태로 도입**했다. `Get`/`Exists`의 만료 검사는 3-6에서 추가했다.
+- Redis 규칙: 정수가 아니면 `value is not an integer or out of range`, `초×1000` 또는 `now+ms` 오버플로는 `invalid expire time in '<cmd>' command`(둘 다 키 존재 검사보다 먼저). 이미 지난 시각(0·음수 포함)은 TTL을 심지 않고 키를 삭제하며 `1`을 반환한다.
+- **미지원**: `NX/XX/GT/LT` 옵션은 `-ERR syntax error`를 낸다(Redis는 허용). 실제 `redis-server` 대조는 아직 하지 않았다(⚠️ 확인 필요).
+
+#### 3-3 구현 메모
+
+- `remainingTTL`(`internal/command/ttl.go`) 하나가 `TTL`/`PTTL`을 처리한다: 키 없음 `-2`, TTL 없음 `-1`. `TTL`은 Redis처럼 반올림(`(ms+500)/1000`)이라 1499ms는 `1`, 1500ms는 `2`, 499ms는 `0`이다.
+- 3-6 이전에는 시간이 지난 키가 남아 남은 시간이 음수일 수 있어 `0`으로 보정했으나, lazy expiry 도입 후 만료 키는 `-2`가 되므로 이 보정은 제거했다. 만료 밀리초 당일에는 `0`이 나온다.
+
+#### 3-4 구현 메모
+
+- `persist`(`internal/command/ttl.go`)는 `db.Persist`에 위임한다. 키가 없거나 TTL이 없으면 `0`, 제거했으면 `1`. 키와 값은 그대로 남는다.
+
+#### 3-5 구현 메모
+
+- `set`(`internal/command/dispatcher.go`)의 arity를 `-3`으로 완화하고 `NX|XX`, `EX|PX` 옵션을 파싱한다(대소문자 무관). Redis처럼 **옵션 전체를 먼저 검사**해 구문 오류가 숫자 오류보다 앞선다: `NX`+`XX`, `EX`+`PX`, 값 없는 `EX`, 알 수 없는 옵션은 `syntax error`. 같은 옵션을 반복하면(`EX 10 EX 20`) 마지막 값이 적용된다.
+- 이후 `EX`/`PX` 값 검증: 정수가 아니면 `value is not an integer or out of range`, 0 이하·곱셈 오버플로·`now+ms` 오버플로는 `invalid expire time in 'set' command`. 조건(`NX`/`XX`)이 맞지 않으면 null bulk를 내고 값·TTL을 바꾸지 않는다. 이 검증은 조건 검사보다 앞이라 `NX`에 막힐 키라도 잘못된 `EX`는 에러다.
+- 성공 시 `db.Set`(TTL 제거) 후 `SetExpire`. 이 정책으로 `SET k v`는 옛 TTL을 지우고 `SET k v EX n`은 새 TTL로 교체한다.
+- `SET k v extra`는 이제 arity 에러가 아니라 `syntax error`다(Redis와 동일). `dispatcher_test.go`의 arity 케이스를 옮겼다.
+
+#### 3-6 구현 메모
+
+- `store.DB.expireIfNeeded(key)`(`internal/store/db.go`)가 만료된 키를 `data`/`expires`에서 지운다. `Get`/`Exists`/`Delete`/`Replace`/`SetExpire`/`ExpireAt`/`Persist`가 모두 첫 줄에서 호출하므로 명령 코드는 만료를 신경 쓰지 않는다(명령은 `db.data`를 직접 보지 않는다). `Set`은 덮어쓰며 TTL도 지우므로 호출하지 않는다.
+- **만료 판정은 Redis와 같이 `now > at`**: 만료 시각의 그 밀리초 동안은 아직 살아 있다. 반면 `EXPIRE`/`SET EX`가 이미 지난 시각(`at <= now`)을 받으면 키를 즉시 삭제하거나 거부한다.
+- `Delete`/`Persist`/`SetExpire`가 만료 검사를 먼저 하므로 만료된 키에 대해 `DEL`은 `0`, `EXPIRE`/`PERSIST`는 `0`, `SETNX`/`SET NX`는 성공한다. `Replace`도 먼저 검사해서 `INCR`/`LPUSH` 등이 만료 키 위에 새로 만든 키가 옛 TTL을 물려받지 않는다.
+- `Len()`은 아직 지워지지 않은 만료 키를 포함한다(Redis `DBSIZE`도 마찬가지). 접근하지 않는 만료 키는 3-7 active expiry가 지운다.
+- 테스트: `store`의 `TestDB_LazyExpiry`(메서드별 경계 시각 `now==at` 생존 / `now==at+1` 소멸), `command`의 `TestExpiry_LazyThroughCommands`(명령 16종). 기존 TTL 테스트는 실제 시계 아래서 `at=1000` 같은 과거 시각이 즉시 만료되므로 가짜 시계로 바꿨다.
+
+#### 3-7 구현 메모
+
+- **샘플링 (`store.DB.ActiveExpireCycle`, `internal/store/db.go`)**: TTL이 있는 키(`expires`)에서 최대 20개를 골라 만료된 것을 지우고, 표본의 25% 초과가 만료였으면 다시 샘플링한다(Redis `ACTIVE_EXPIRE_CYCLE_KEYS_PER_LOOP`/`ACCEPTABLE_STALE`와 같은 값). 반복할 때마다 최소 1개가 지워져 반드시 끝난다. 반환값은 삭제한 키 수.
+- **표본은 Go 맵 순회**: 맵 range는 임의 위치에서 시작하므로 호출마다 다른 키를 보지만, 같은 버킷의 키들은 독립 표본이 아니라 Redis의 `dictGetSomeKeys`보다 거칠다.
+- **주기 작업 자리 (`internal/network/server.go`)**: `Handler`가 선택 인터페이스 `network.Cron`(`Cron()`)을 구현하면 `execute()`가 `select`로 요청과 100ms `Ticker`를 함께 기다린다(Redis hz 10). 구현하지 않으면 `tick`이 nil 채널이라 기존 동작 그대로다. Cron은 명령과 **같은 executor goroutine**에서 실행돼 DB에 락이 필요 없고, `Close()`로 `reqs`가 닫히면 ticker도 멈춘다. panic은 `handle`과 같이 recover한다. `command.Dispatcher.Cron()`이 `ActiveExpireCycle`을 호출한다.
+- 시간 상한은 3-8에서 추가했다(아래).
+- 테스트: `store`의 `TestDB_ActiveExpireCycle`(접근 없는 만료 키 제거, 살아 있는 키·TTL 없는 키 보존, 경계 밀리초, 25% 이하 표본이 반복 호출로 모두 제거됨), `network`의 `cron_test.go`(Handle과 Cron이 락 없는 공유 변수를 만져도 `-race`가 통과해 같은 goroutine임을 확인, Cron panic 복구, Cron 미구현 핸들러), `command`의 `TestDispatcher_CronRemovesUnaccessedExpiredKeys`.
+
+#### 3-8 구현 메모
+
+- `ActiveExpireCycle(budget time.Duration)`은 pass(샘플 20개)마다 `time.Now()` 기준 경과 시간을 확인하고 예산을 넘기면 만료 키가 남아 있어도 멈춘다. 남은 키는 다음 Cron(100ms 뒤)이 이어받는다. 최소 1 pass는 항상 돌고(`budget=0`이면 정확히 1 pass), 예산 초과는 최대 1 pass(20개) 분량이다. 예산 측정은 가짜 `Clock`이 아니라 실제 시간이라 테스트용으로 예산을 인자로 받는다. `Dispatcher.Cron`의 예산은 25ms(`activeExpireBudget`, 100ms 주기의 25% = Redis와 같은 CPU 비율)다.
+- **측정 (2026-12, 단일 실행, 만료 키 100만 개, Mac)**: 상한 없이 한 번에 지우면 약 313ms(`-race` 362ms) 동안 executor를 점유한다. 예산 25ms에서는 14번의 cycle로 나눠 지우고 **최악의 cycle이 25.8ms**였다(`TestDB_ActiveExpireCycle_MillionKeysLatency`, `-short`에서는 건너뜀). 명령은 executor에서 직렬 실행되므로 명령이 Cron 때문에 기다리는 최대 시간이 한 cycle 길이다. 명령 응답 지연을 서버 끝에서 끝까지(redis-benchmark 등) 재지는 않았다(⚠️ 확인 필요).
+- 비용: 100만 개가 모두 지워지기까지 약 14 cycle × 100ms ≈ 1.4초 걸린다. 그동안은 lazy expiry가 접근하는 키를 먼저 처리하므로 만료된 값이 읽히지는 않는다.
+
+#### Phase 3 실제 Redis 대조 (2026-12-06, redis-server 8.10.3)
+
+- 같은 명령 시나리오 165개를 우리 서버와 실제 `redis-server`에 RESP 원문 바이트로 보내 모든 응답을 비교했다: **148개 일치, 17개 차이**. 대상은 `EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT`(경계값·오버플로·과거 시각·타입별), `TTL/PTTL`(반올림), `PERSIST`, `SET` 옵션 조합·에러 우선순위, 명령별 TTL 유지/제거, 실제 시간으로 대기하는 lazy expiry(`PX 100` 후 250ms sleep 뒤 `GET/EXISTS/TTL/DEL/EXPIRE/PERSIST/SETNX/SET NX·XX/INCR/APPEND/LPUSH/HSET/ZADD/SADD/MGET`).
+- **대조로 찾아 고친 버그**: Go `strconv.ParseInt`는 `+10`, `010`, `-0`, `00`을 받지만 Redis(`string2ll`)는 `value is not an integer or out of range`다. 새 명령(`EXPIRE` 계열, `SET EX/PX`)은 `parseStrictInt`(`internal/command/ttl.go`)로 Redis와 같게 맞췄다.
+- **남은 차이 17개 (모두 알고 있는 것)**:
+  - 미지원 옵션 13개: `EXPIRE/PEXPIRE`의 `NX/XX/GT/LT`(Redis는 동작, 우리는 `syntax error`; 알 수 없는 옵션은 Redis가 `Unsupported option FOO`), `SET`의 `GET/KEEPTTL/EXAT/PXAT`.
+  - `SET`의 `EX/PX` 오버플로 4개: `SET k v PX 9223372036854775807`이나 `EX 9223372036854775`는 Redis가 `OK`를 내고 키가 곧바로 사라진다(`now+ms`가 오버플로해 과거 시각이 되는 것으로 보인다). 같은 값을 `PEXPIRE`에는 Redis도 `invalid expire time`을 낸다. 우리는 `SET`에서도 `invalid expire time`을 내는 쪽이 낫다고 보고 맞추지 않았다.
+- **⚠️ 이 대조가 다루지 않은 것**: active expiry(접근 없는 만료 키의 제거)는 우리 서버에 `DBSIZE`/`INFO`가 없어 외부에서 관찰하지 못했고 단위 테스트로만 검증했다. 명령 응답 지연의 끝에서 끝까지 측정도 하지 않았다.
+- **⚠️ 기존 명령에 같은 문제가 남아 있다**: `INCR/DECR`(`incrBy`), `LRANGE` 인덱스, `ZADD` 점수 등 `strconv.ParseInt`를 쓰는 기존 코드는 `+5`, `010` 같은 입력을 받는다(예: `SET n +5` 후 `INCR n`이 우리는 `6`, Redis는 에러). Phase 3 범위 밖이라 고치지 않았다.
 
 #### 핵심 설계 포인트
 

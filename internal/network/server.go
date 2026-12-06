@@ -6,6 +6,7 @@ import (
 	"net"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"redis-from-scratch/internal/protocol"
 )
@@ -16,6 +17,9 @@ const (
 	// defaultQueryLimit는 Redis client-query-buffer-limit 기본값(1GB)과 같다.
 	defaultQueryLimit = 1 << 30
 
+	// defaultCronInterval은 Cron 핸들러의 주기 작업 간격이다(Redis hz 10).
+	defaultCronInterval = 100 * time.Millisecond
+
 	// idleQueryCap보다 큰 query buffer는 내용이 거의 비면 반납한다.
 	idleQueryCap = 64 * 1024
 )
@@ -24,6 +28,13 @@ const (
 // executor goroutine only, so implementations need no locking.
 type Handler interface {
 	Handle(args [][]byte) protocol.Value
+}
+
+// Cron is implemented by a Handler that has periodic work, such as active
+// expiry. The server calls Cron on the executor goroutine, never concurrently
+// with Handle, so it may touch the same state without locking.
+type Cron interface {
+	Cron()
 }
 
 type request struct {
@@ -38,6 +49,7 @@ type Server struct {
 	handler    Handler
 	reqs       chan request
 	queryLimit int // 연결당 미완성 query buffer 상한(바이트)
+	cronEvery  time.Duration
 
 	// connections
 	execDone chan struct{}
@@ -56,10 +68,15 @@ func New(h Handler) *Server {
 }
 
 func newServer(h Handler, queryLimit int) *Server {
+	return newServerWithCron(h, queryLimit, defaultCronInterval)
+}
+
+func newServerWithCron(h Handler, queryLimit int, cronEvery time.Duration) *Server {
 	s := &Server{
 		handler:    h,
 		reqs:       make(chan request),
 		queryLimit: queryLimit,
+		cronEvery:  cronEvery,
 		execDone:   make(chan struct{}),
 		active:     make(map[net.Conn]struct{}),
 	}
@@ -67,11 +84,40 @@ func newServer(h Handler, queryLimit int) *Server {
 	return s
 }
 
+// execute runs commands one at a time. If the handler implements Cron it also
+// runs it on every tick, on this same goroutine, so periodic work and commands
+// never overlap. It returns when reqs is closed (Close), which stops the ticker.
 func (s *Server) execute() {
 	defer close(s.execDone)
-	for r := range s.reqs {
-		r.reply <- s.handle(r.args)
+
+	var tick <-chan time.Time // nil blocks forever: no Cron, no ticks
+	if _, ok := s.handler.(Cron); ok {
+		ticker := time.NewTicker(s.cronEvery)
+		defer ticker.Stop()
+		tick = ticker.C
 	}
+	for {
+		select {
+		case r, ok := <-s.reqs:
+			if !ok {
+				return
+			}
+			r.reply <- s.handle(r.args)
+		case <-tick:
+			s.cron()
+		}
+	}
+}
+
+// cron runs the handler's periodic work; like handle, it must not let a panic
+// kill the executor.
+func (s *Server) cron() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("panic in cron: %v\n%s", r, debug.Stack())
+		}
+	}()
+	s.handler.(Cron).Cron()
 }
 
 // handle runs the handler and turns a panic into an error reply. If the

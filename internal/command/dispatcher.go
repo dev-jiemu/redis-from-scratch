@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"redis-from-scratch/internal/protocol"
 	"redis-from-scratch/internal/store"
@@ -33,7 +34,7 @@ var table = map[string]*command{
 	"ping":   {"ping", -1, ping},
 	"echo":   {"echo", 2, echo},
 	"get":    {"get", 2, get},
-	"set":    {"set", 3, set},
+	"set":    {"set", -3, set},
 	"del":    {"del", -2, del},
 	"exists": {"exists", -2, exists},
 	"incr":   {"incr", 2, incr},
@@ -60,6 +61,14 @@ var table = map[string]*command{
 	"smembers":  {"smembers", 2, smembers},
 	"sismember": {"sismember", 3, sismember},
 	"sinter":    {"sinter", -2, sinter},
+	// TTL
+	"expire":    {"expire", -3, expire},
+	"pexpire":   {"pexpire", -3, pexpire},
+	"expireat":  {"expireat", -3, expireat},
+	"pexpireat": {"pexpireat", -3, pexpireat},
+	"ttl":       {"ttl", 2, ttl},
+	"pttl":      {"pttl", 2, pttl},
+	"persist":   {"persist", 2, persist},
 	// ZSet
 	"zadd":          {"zadd", -4, zadd},
 	"zscore":        {"zscore", 3, zscore},
@@ -76,6 +85,17 @@ type Dispatcher struct {
 
 func New(db *store.DB) *Dispatcher {
 	return &Dispatcher{db: db}
+}
+
+// activeExpireBudget caps how long one Cron call may hold the executor. The
+// server runs Cron every 100ms, so 25ms is 25% of the executor's time, the same
+// share Redis gives active expiry.
+const activeExpireBudget = 25 * time.Millisecond
+
+// Cron runs the periodic housekeeping: it removes expired keys that were never
+// accessed. The server calls it from the executor goroutine between commands.
+func (d *Dispatcher) Cron() {
+	d.db.ActiveExpireCycle(activeExpireBudget)
 }
 
 // Handle runs one command. args is non-empty: args[0] is the command name.
@@ -118,8 +138,64 @@ func get(db *store.DB, args [][]byte) protocol.Value {
 	return bulk(obj.Str)
 }
 
+// set implements SET key value [NX|XX] [EX seconds|PX milliseconds]. The GET,
+// EXAT, PXAT and KEEPTTL options are not supported and reply with a syntax
+// error.
 func set(db *store.DB, args [][]byte) protocol.Value {
-	db.Set(string(args[1]), store.NewString(args[2]))
+	var nx, xx, ex, px bool
+	var expireArg []byte
+	// Every option is checked before anything else, as in Redis, so a syntax
+	// error wins over a bad number.
+	for i := 3; i < len(args); i++ {
+		switch strings.ToLower(string(args[i])) {
+		case "nx":
+			if xx {
+				return errReply("syntax error")
+			}
+			nx = true
+		case "xx":
+			if nx {
+				return errReply("syntax error")
+			}
+			xx = true
+		case "ex", "px":
+			isEx := strings.EqualFold(string(args[i]), "ex")
+			if (isEx && px) || (!isEx && ex) || i+1 >= len(args) {
+				return errReply("syntax error")
+			}
+			ex, px = isEx, !isEx
+			i++
+			expireArg = args[i]
+		default:
+			return errReply("syntax error")
+		}
+	}
+
+	var atMs int64
+	if ex || px {
+		n, ok := parseStrictInt(expireArg)
+		if !ok {
+			return errNotInteger()
+		}
+		unitMs := int64(1)
+		if ex {
+			unitMs = 1000
+		}
+		now := db.Now()
+		if n <= 0 || n > math.MaxInt64/unitMs || n*unitMs > math.MaxInt64-now {
+			return errReply("invalid expire time in 'set' command")
+		}
+		atMs = now + n*unitMs
+	}
+
+	key := string(args[1])
+	if exists := db.Exists(key); (nx && exists) || (xx && !exists) {
+		return protocol.Value{Kind: protocol.BulkString, Null: true}
+	}
+	db.Set(key, store.NewString(args[2]))
+	if atMs != 0 {
+		db.SetExpire(key, atMs)
+	}
 	return simple("OK")
 }
 

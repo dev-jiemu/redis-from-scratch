@@ -6,10 +6,10 @@ import (
 	"redis-from-scratch/internal/store"
 )
 
-// TTL을 명령으로 설정하는 기능(3-2)이 들어오기 전이므로 DB에 직접 심어서 확인한다.
+// DB에 TTL을 직접 심어서(fake clock보다 미래 시각) 어떤 명령이 TTL을 유지·제거하는지 확인한다.
 // 값만 바꾸는 명령은 TTL을 유지하고, SET/MSET은 지우고, 키가 사라지면 TTL도 사라진다.
 func TestTTL_WhichCommandsKeepIt(t *testing.T) {
-	const at = 123456
+	const at = 123456 // fake clock(1000)보다 미래
 	tests := []struct {
 		name     string
 		setup    [][]string
@@ -35,7 +35,7 @@ func TestTTL_WhichCommandsKeepIt(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db := store.New()
+			db := store.NewWithClock(&fakeClock{now: 1000})
 			d := New(db)
 			for _, c := range tt.setup {
 				run(d, c...)

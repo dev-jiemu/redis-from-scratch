@@ -106,7 +106,6 @@ func TestDispatcher_WrongArity(t *testing.T) {
 		{[]string{"GET"}, "get"},
 		{[]string{"GET", "a", "b"}, "get"},
 		{[]string{"SET", "k"}, "set"},
-		{[]string{"SET", "k", "v", "extra"}, "set"},
 		{[]string{"DEL"}, "del"},
 		{[]string{"EXISTS"}, "exists"},
 		{[]string{"INCR"}, "incr"},
