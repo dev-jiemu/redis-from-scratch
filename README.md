@@ -168,6 +168,21 @@ make bench   # go test -bench=. -benchmem ./...
 
 구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) → 4-3 말단 손상 처리 → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 → 4-5 `BGREWRITEAOF`.
 
+#### 4-2 진행 계획 (미착수, 방향 메모)
+
+4-1을 검토한 뒤 이어서 진행한다. 아래는 아직 확정이 아니라 제안이다.
+
+- **플래그**: `-appendfsync always|everysec|no`, 기본값은 Redis와 같은 `everysec`. 잘못된 값은 시작 시 에러로 거부한다.
+- **`always`**: 명령마다 `write` 뒤에 `fsync`하고 그 다음에 응답한다. fsync 실패 시 4-1의 쓰기 실패와 같은 에러 응답 경로를 쓴다.
+- **`everysec`**: 별도 goroutine이 1초마다 `fsync`한다. 이 goroutine은 `AOF.Close()`가 종료 신호를 보내고 끝날 때까지 기다려, 언제 어떻게 끝나는지 분명히 한다(goroutine 누수 방지). executor는 fsync를 기다리지 않는다. `Append`와 fsync goroutine이 같은 `*os.File`을 쓰므로 동시 접근 경계를 정해야 한다(fsync는 `Write`와 동시 호출해도 안전하지만 `Close`와는 아니다).
+- **`no`**: fsync하지 않고 OS에 맡긴다(4-1의 현재 동작).
+- **검증 (계획서 4-2 + Phase 4 완료 기준)**:
+  - 정책별 처리량 벤치마크 비교표: `redis-benchmark -t set -q -n 100000`을 `always`/`everysec`/`no`와 AOF 끔에 대해 측정하고, 단일 실행임을 밝혀 README에 표로 남긴다.
+  - `kill -9` 후 재시작 시 `everysec`은 약 1초 이내 손실만 발생함을 테스트로 입증한다. 단, 프로세스 `kill -9`는 OS 버퍼에 이미 있는 데이터를 잃지 않으므로 기계 전체 크래시와는 구분해서 적어야 한다(⚠️ 이 점을 테스트로 어떻게 보일지 결정 필요).
+- **열린 질문**:
+  - fsync 지연이 executor를 막는 `always`에서 응답 지연을 얼마나 허용할지(벤치마크로만 확인).
+  - `everysec` goroutine이 fsync 중 `Append`를 막지 않도록 락 없이 갈지(fsync는 `*os.File`에 동시 호출 가능) 확인 필요.
+
 #### 4-1 구현 메모
 
 - **사용법**: `go run ./cmd/server -aof appendonly.aof`. 기본값은 빈 문자열이라 영속성이 꺼져 있다(Redis `appendonly no`). 시작 시 파일이 있으면 재생하고(`aof: replayed N commands`), 이후 쓰기 명령을 이어서 append한다.
