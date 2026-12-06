@@ -1,8 +1,6 @@
 package command
 
 import (
-	"strconv"
-
 	"redis-from-scratch/internal/protocol"
 	"redis-from-scratch/internal/store"
 )
@@ -64,12 +62,12 @@ func llen(db *store.DB, args [][]byte) protocol.Value {
 }
 
 func lrange(db *store.DB, args [][]byte) protocol.Value {
-	start, err := strconv.ParseInt(string(args[2]), 10, 64)
-	if err != nil {
+	start, ok := parseStrictInt(args[2])
+	if !ok {
 		return errNotInteger()
 	}
-	stop, err := strconv.ParseInt(string(args[3]), 10, 64)
-	if err != nil {
+	stop, ok := parseStrictInt(args[3])
+	if !ok {
 		return errNotInteger()
 	}
 	obj, errv := getList(db, string(args[1]))
@@ -116,8 +114,8 @@ func pop(db *store.DB, args [][]byte, left bool) protocol.Value {
 	var count int64 = 1
 	if hasCount {
 		// Redis uses the same message for a non-integer and a negative count.
-		n, err := strconv.ParseInt(string(args[2]), 10, 64)
-		if err != nil || n < 0 {
+		n, ok := parseStrictInt(args[2])
+		if !ok || n < 0 {
 			return errReply("value is out of range, must be positive")
 		}
 		count = n

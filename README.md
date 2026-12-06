@@ -147,12 +147,12 @@ make bench   # go test -bench=. -benchmem ./...
 #### Phase 3 실제 Redis 대조 (2026-12-06, redis-server 8.10.3)
 
 - 같은 명령 시나리오 165개를 우리 서버와 실제 `redis-server`에 RESP 원문 바이트로 보내 모든 응답을 비교했다: **148개 일치, 17개 차이**. 대상은 `EXPIRE/PEXPIRE/EXPIREAT/PEXPIREAT`(경계값·오버플로·과거 시각·타입별), `TTL/PTTL`(반올림), `PERSIST`, `SET` 옵션 조합·에러 우선순위, 명령별 TTL 유지/제거, 실제 시간으로 대기하는 lazy expiry(`PX 100` 후 250ms sleep 뒤 `GET/EXISTS/TTL/DEL/EXPIRE/PERSIST/SETNX/SET NX·XX/INCR/APPEND/LPUSH/HSET/ZADD/SADD/MGET`).
-- **대조로 찾아 고친 버그**: Go `strconv.ParseInt`는 `+10`, `010`, `-0`, `00`을 받지만 Redis(`string2ll`)는 `value is not an integer or out of range`다. 새 명령(`EXPIRE` 계열, `SET EX/PX`)은 `parseStrictInt`(`internal/command/ttl.go`)로 Redis와 같게 맞췄다.
+- **대조로 찾아 고친 버그**: Go `strconv.ParseInt`는 `+10`, `010`, `-0`, `00`을 받지만 Redis(`string2ll`)는 `value is not an integer or out of range`다. 새 명령(`EXPIRE` 계열, `SET EX/PX`)은 `parseStrictInt`(`internal/command/dispatcher.go`)로 Redis와 같게 맞췄다.
 - **남은 차이 17개 (모두 알고 있는 것)**:
   - 미지원 옵션 13개: `EXPIRE/PEXPIRE`의 `NX/XX/GT/LT`(Redis는 동작, 우리는 `syntax error`; 알 수 없는 옵션은 Redis가 `Unsupported option FOO`), `SET`의 `GET/KEEPTTL/EXAT/PXAT`.
   - `SET`의 `EX/PX` 오버플로 4개: `SET k v PX 9223372036854775807`이나 `EX 9223372036854775`는 Redis가 `OK`를 내고 키가 곧바로 사라진다(`now+ms`가 오버플로해 과거 시각이 되는 것으로 보인다). 같은 값을 `PEXPIRE`에는 Redis도 `invalid expire time`을 낸다. 우리는 `SET`에서도 `invalid expire time`을 내는 쪽이 낫다고 보고 맞추지 않았다.
 - **⚠️ 이 대조가 다루지 않은 것**: active expiry(접근 없는 만료 키의 제거)는 우리 서버에 `DBSIZE`/`INFO`가 없어 외부에서 관찰하지 못했고 단위 테스트로만 검증했다. 명령 응답 지연의 끝에서 끝까지 측정도 하지 않았다.
-- **⚠️ 기존 명령에 같은 문제가 남아 있다**: `INCR/DECR`(`incrBy`), `LRANGE` 인덱스, `ZADD` 점수 등 `strconv.ParseInt`를 쓰는 기존 코드는 `+5`, `010` 같은 입력을 받는다(예: `SET n +5` 후 `INCR n`이 우리는 `6`, Redis는 에러). Phase 3 범위 밖이라 고치지 않았다.
+- **정수 파싱 통일 (2026-12-06)**: 기존 명령도 `parseStrictInt`(`internal/command/dispatcher.go`)로 바꿨다: `INCR/DECR`의 저장값, `LRANGE`/`ZRANGE` 인덱스, `LPOP/RPOP` count, `ZRANGEBYSCORE LIMIT`. 6개 명령 × 15개 입력(`+5`·`010`·`-0`·공백·int64 경계·빈 문자열 등) 90개 시나리오를 실제 `redis-server`와 대조해 **전부 일치**했다. 점수(`ZADD`, `ZRANGEBYSCORE` 경계)는 정수가 아니라 실수 파싱이라 이번 범위에서 제외했고 별도 대조가 필요하다(⚠️ 확인 필요). RESP 길이 헤더(`protocol/parser.go`)의 `ParseInt`도 대상이 아니다.
 
 #### 핵심 설계 포인트
 

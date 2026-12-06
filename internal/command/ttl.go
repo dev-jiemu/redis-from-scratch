@@ -2,7 +2,6 @@ package command
 
 import (
 	"math"
-	"strconv"
 
 	"redis-from-scratch/internal/protocol"
 	"redis-from-scratch/internal/store"
@@ -98,22 +97,4 @@ func persist(db *store.DB, args [][]byte) protocol.Value {
 		return integer(0)
 	}
 	return integer(1)
-}
-
-// parseStrictInt parses a decimal int64 the way Redis does (string2ll):
-// no "+" sign, no leading zeros, no "-0", no surrounding spaces. Go's
-// strconv.ParseInt accepts all of those, so it cannot be used on its own.
-func parseStrictInt(b []byte) (int64, bool) {
-	if string(b) == "0" {
-		return 0, true
-	}
-	digits := b
-	if len(digits) > 0 && digits[0] == '-' {
-		digits = digits[1:]
-	}
-	if len(digits) == 0 || digits[0] < '1' || digits[0] > '9' {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(string(b), 10, 64)
-	return n, err == nil
 }

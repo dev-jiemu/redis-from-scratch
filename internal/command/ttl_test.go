@@ -222,24 +222,6 @@ func TestDispatcher_CronRemovesUnaccessedExpiredKeys(t *testing.T) {
 	}
 }
 
-// Redis(string2ll)는 "+10", "010", "-0", " 10" 같은 표기를 정수로 보지 않는다.
-func TestParseStrictInt(t *testing.T) {
-	valid := map[string]int64{
-		"0": 0, "5": 5, "10": 10, "-1": -1, "-10": -10,
-		"9223372036854775807": 9223372036854775807, "-9223372036854775808": -9223372036854775808,
-	}
-	for in, want := range valid {
-		if got, ok := parseStrictInt([]byte(in)); !ok || got != want {
-			t.Errorf("parseStrictInt(%q) = %d, %v; want %d, true", in, got, ok, want)
-		}
-	}
-	for _, in := range []string{"", "+", "-", "+10", "+0", "-0", "00", "010", "-010", " 10", "10 ", "1.5", "abc", "1e3", "0x10", "1_000", "9223372036854775808", "-9223372036854775809"} {
-		if got, ok := parseStrictInt([]byte(in)); ok {
-			t.Errorf("parseStrictInt(%q) = %d, true; want not an integer", in, got)
-		}
-	}
-}
-
 func TestExpireAndSet_RejectNonCanonicalIntegers(t *testing.T) {
 	const notInt = "-ERR value is not an integer or out of range\r\n"
 	for _, in := range []string{"+10", "010", "-0", "00", " 10"} {

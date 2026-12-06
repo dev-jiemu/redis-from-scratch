@@ -277,3 +277,57 @@ func TestDispatcher_SetOverwritesAnyType(t *testing.T) {
 		t.Errorf("GET = %q", got)
 	}
 }
+
+// Redis(string2ll)는 "+10", "010", "-0", " 10" 같은 표기를 정수로 보지 않는다.
+func TestParseStrictInt(t *testing.T) {
+	valid := map[string]int64{
+		"0": 0, "5": 5, "10": 10, "-1": -1, "-10": -10,
+		"9223372036854775807": 9223372036854775807, "-9223372036854775808": -9223372036854775808,
+	}
+	for in, want := range valid {
+		if got, ok := parseStrictInt([]byte(in)); !ok || got != want {
+			t.Errorf("parseStrictInt(%q) = %d, %v; want %d, true", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"", "+", "-", "+10", "+0", "-0", "00", "010", "-010", " 10", "10 ", "1.5", "abc", "1e3", "0x10", "1_000", "9223372036854775808", "-9223372036854775809"} {
+		if got, ok := parseStrictInt([]byte(in)); ok {
+			t.Errorf("parseStrictInt(%q) = %d, true; want not an integer", in, got)
+		}
+	}
+}
+
+// 기존 명령도 Redis처럼 "+5", "010", "-0" 같은 표기를 정수로 받지 않는다.
+func TestNonCanonicalIntegersRejected(t *testing.T) {
+	const notInt = "-ERR value is not an integer or out of range\r\n"
+	const negCount = "-ERR value is out of range, must be positive\r\n"
+	for _, in := range []string{"+5", "010", "-0", "00", " 5", "5 ", "1e1"} {
+		tests := []struct {
+			name  string
+			setup [][]string
+			cmd   []string
+			want  string
+		}{
+			{"INCR on value", [][]string{{"SET", "k", in}}, []string{"INCR", "k"}, notInt},
+			{"DECR on value", [][]string{{"SET", "k", in}}, []string{"DECR", "k"}, notInt},
+			{"LRANGE start", [][]string{{"RPUSH", "k", "a"}}, []string{"LRANGE", "k", in, "1"}, notInt},
+			{"LRANGE stop", [][]string{{"RPUSH", "k", "a"}}, []string{"LRANGE", "k", "0", in}, notInt},
+			{"LPOP count", [][]string{{"RPUSH", "k", "a"}}, []string{"LPOP", "k", in}, negCount},
+			{"RPOP count", [][]string{{"RPUSH", "k", "a"}}, []string{"RPOP", "k", in}, negCount},
+			{"ZRANGE start", [][]string{{"ZADD", "k", "1", "a"}}, []string{"ZRANGE", "k", in, "1"}, notInt},
+			{"ZRANGE stop", [][]string{{"ZADD", "k", "1", "a"}}, []string{"ZRANGE", "k", "0", in}, notInt},
+			{"ZRANGEBYSCORE LIMIT offset", [][]string{{"ZADD", "k", "1", "a"}}, []string{"ZRANGEBYSCORE", "k", "-inf", "+inf", "LIMIT", in, "1"}, notInt},
+			{"ZRANGEBYSCORE LIMIT count", [][]string{{"ZADD", "k", "1", "a"}}, []string{"ZRANGEBYSCORE", "k", "-inf", "+inf", "LIMIT", "0", in}, notInt},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name+" "+in, func(t *testing.T) {
+				d := newDispatcher()
+				for _, c := range tt.setup {
+					run(d, c...)
+				}
+				if got := run(d, tt.cmd...); got != tt.want {
+					t.Errorf("%v = %q, want %q", tt.cmd, got, tt.want)
+				}
+			})
+		}
+	}
+}

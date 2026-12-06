@@ -169,12 +169,12 @@ func zrange(db *store.DB, args [][]byte) protocol.Value {
 	default:
 		return errSyntax()
 	}
-	start, err := strconv.ParseInt(string(args[2]), 10, 64)
-	if err != nil {
+	start, ok := parseStrictInt(args[2])
+	if !ok {
 		return errNotInteger()
 	}
-	stop, err := strconv.ParseInt(string(args[3]), 10, 64)
-	if err != nil {
+	stop, ok := parseStrictInt(args[3])
+	if !ok {
 		return errNotInteger()
 	}
 	obj, errv := getZSet(db, string(args[1]))
@@ -196,10 +196,10 @@ func zrangebyscore(db *store.DB, args [][]byte) protocol.Value {
 		case strings.EqualFold(string(args[i]), "withscores"):
 			withScores = true
 		case strings.EqualFold(string(args[i]), "limit") && i+2 < len(args):
-			var err1, err2 error
-			offset, err1 = strconv.ParseInt(string(args[i+1]), 10, 64)
-			count, err2 = strconv.ParseInt(string(args[i+2]), 10, 64)
-			if err1 != nil || err2 != nil {
+			var ok1, ok2 bool
+			offset, ok1 = parseStrictInt(args[i+1])
+			count, ok2 = parseStrictInt(args[i+2])
+			if !ok1 || !ok2 {
 				return errNotInteger()
 			}
 			i += 2
