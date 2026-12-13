@@ -136,7 +136,7 @@ func (d *Dispatcher) Handle(args [][]byte) protocol.Value {
 	}
 	// Written before the reply goes out, so a client that got its reply can
 	// count on the command being in the log.
-	if err := d.log.Append(args); err != nil {
+	if err := d.log.Append(logArgs(d.db, cmd.name, args)); err != nil {
 		log.Printf("aof: append %q failed: %v", args[0], err)
 		return errReply("failed to write the append only file")
 	}
@@ -173,7 +173,8 @@ func get(db *store.DB, args [][]byte) protocol.Value {
 // EXAT, PXAT and KEEPTTL options are not supported and reply with a syntax
 // error.
 func set(db *store.DB, args [][]byte) protocol.Value {
-	var nx, xx, ex, px bool
+	var nx, xx bool
+	var ttlOpt string // "ex", "px" or "pxat"; at most one kind may appear
 	var expireArg []byte
 	// Every option is checked before anything else, as in Redis, so a syntax
 	// error wins over a bad number.
@@ -189,12 +190,12 @@ func set(db *store.DB, args [][]byte) protocol.Value {
 				return errReply("syntax error")
 			}
 			xx = true
-		case "ex", "px":
-			isEx := strings.EqualFold(string(args[i]), "ex")
-			if (isEx && px) || (!isEx && ex) || i+1 >= len(args) {
+		case "ex", "px", "pxat":
+			opt := strings.ToLower(string(args[i]))
+			if (ttlOpt != "" && ttlOpt != opt) || i+1 >= len(args) {
 				return errReply("syntax error")
 			}
-			ex, px = isEx, !isEx
+			ttlOpt = opt
 			i++
 			expireArg = args[i]
 		default:
@@ -203,20 +204,23 @@ func set(db *store.DB, args [][]byte) protocol.Value {
 	}
 
 	var atMs int64
-	if ex || px {
+	if ttlOpt != "" {
 		n, ok := parseStrictInt(expireArg)
 		if !ok {
 			return errNotInteger()
 		}
 		unitMs := int64(1)
-		if ex {
+		if ttlOpt == "ex" {
 			unitMs = 1000
 		}
 		now := db.Now()
 		if n <= 0 || n > math.MaxInt64/unitMs || n*unitMs > math.MaxInt64-now {
 			return errReply("invalid expire time in 'set' command")
 		}
-		atMs = now + n*unitMs
+		atMs = n * unitMs
+		if ttlOpt != "pxat" {
+			atMs += now
+		}
 	}
 
 	key := string(args[1])
@@ -225,7 +229,12 @@ func set(db *store.DB, args [][]byte) protocol.Value {
 	}
 	db.Set(key, store.NewString(args[2]))
 	if atMs != 0 {
-		db.SetExpire(key, atMs)
+		// Like EXPIRE, a time already past deletes the key (PXAT can be).
+		if atMs <= db.Now() {
+			db.Delete(key)
+		} else {
+			db.SetExpire(key, atMs)
+		}
 	}
 	return simple("OK")
 }

@@ -80,9 +80,9 @@ func TestAOF_LogsOnlyRealChanges(t *testing.T) {
 		{"ZREM existing", [][]string{{"ZADD", "k", "1", "a", "2", "b"}}, []string{"ZREM", "k", "a"}, true},
 		{"ZREM missing", [][]string{{"ZADD", "k", "1", "a"}}, []string{"ZREM", "k", "x"}, false},
 		{"ZRANGE", [][]string{{"ZADD", "k", "1", "a"}}, []string{"ZRANGE", "k", "0", "-1"}, false},
-		{"EXPIRE existing", [][]string{{"SET", "k", "v"}}, []string{"EXPIRE", "k", "100"}, true},
+		{"PEXPIREAT existing", [][]string{{"SET", "k", "v"}}, []string{"PEXPIREAT", "k", "1100000"}, true},
 		{"EXPIRE missing", nil, []string{"EXPIRE", "k", "100"}, false},
-		{"EXPIRE in the past deletes", [][]string{{"SET", "k", "v"}}, []string{"EXPIRE", "k", "-1"}, true},
+		{"PEXPIREAT in the past deletes", [][]string{{"SET", "k", "v"}}, []string{"PEXPIREAT", "k", "1"}, true},
 		{"PERSIST with TTL", [][]string{{"SET", "k", "v"}, {"EXPIRE", "k", "100"}}, []string{"PERSIST", "k"}, true},
 		{"PERSIST without TTL", [][]string{{"SET", "k", "v"}}, []string{"PERSIST", "k"}, false},
 		{"TTL", [][]string{{"SET", "k", "v"}, {"EXPIRE", "k", "100"}}, []string{"TTL", "k"}, false},
@@ -194,7 +194,13 @@ func TestAOF_RestartRestoresData(t *testing.T) {
 		{"EXISTS", "gone"}, {"EXISTS", "emptied"},
 	}
 	for _, r := range reads {
-		if a, b := run(d1, r...), run(d2, r...); a != b {
+		a, b := run(d1, r...), run(d2, r...)
+		// Set와 Hash는 map이라 응답 원소 순서가 실행마다 다르다. 원소 구성만 비교한다.
+		if name := strings.ToUpper(r[0]); name == "SMEMBERS" || name == "HGETALL" {
+			if !reflect.DeepEqual(sortedArray(a), sortedArray(b)) {
+				t.Errorf("%s differs after restart:\n before %q\n after  %q", strings.Join(r, " "), a, b)
+			}
+		} else if a != b {
 			t.Errorf("%s differs after restart:\n before %q\n after  %q", strings.Join(r, " "), a, b)
 		}
 	}

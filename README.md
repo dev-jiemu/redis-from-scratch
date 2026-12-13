@@ -43,7 +43,8 @@ make bench   # go test -bench=. -benchmem ./...
 | 4-1 | AOF: 쓰기 명령 RESP append, 시작 시 재생 | ✅ 완료 |
 | 4-2 | `-appendfsync always\|everysec\|no` fsync 정책 | ✅ 완료 |
 | 4-3 | AOF 말단 손상(잘린 명령) 복구 | ✅ 완료 |
-| 4-4 ~ 4-9 | TTL 절대 시각, rewrite, RDB | ⏳ 예정 |
+| 4-4 | 만료를 절대 시각(`PEXPIREAT`/`SET ... PXAT`)으로 기록 | ✅ 완료 |
+| 4-5 ~ 4-9 | rewrite, RDB | ⏳ 예정 |
 | 5 ~ 7 | 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
 
 ### Phase 1 완료 기준 검증 결과 (2026-11-01, redis-server 8.10.3 대조)
@@ -168,7 +169,43 @@ make bench   # go test -bench=. -benchmem ./...
 
 ### 다음에 이어서 할 작업: Phase 4-A — AOF
 
-구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) ✅ → 4-3 말단 손상 처리 ✅ → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 → 4-5 `BGREWRITEAOF`.
+구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) ✅ → 4-3 말단 손상 처리 ✅ → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 ✅ → 4-5 `BGREWRITEAOF`.
+
+#### 4-5 진행 계획 (미착수, 방향 메모)
+
+4-4를 검토한 뒤 이어서 진행한다. 아래는 아직 확정이 아니라 제안이다. 계획서(`docs/2026-10-25-redis-implementation-plan.md`)의 4-5는 "`BGREWRITEAOF`: 현재 DB를 최소 명령으로 재생성, 진행 중 쓰기는 rewrite 버퍼에 누적 후 반영", 검증은 "rewrite 중 쓰기 부하를 줘도 데이터 유실 없음"이다.
+
+- **명령**: `BGREWRITEAOF`. AOF가 꺼져 있으면 에러, 이미 진행 중이면 중복 시작하지 않고 그 사실을 응답한다(Redis는 "already in progress" 에러).
+- **최소 명령으로 재생성**: 키마다 타입별 명령으로 만든다. 4-4에서 정한 TTL 형식을 그대로 쓴다.
+
+  | 타입 | 재생성 명령 |
+  |---|---|
+  | String | `SET k v` |
+  | List | `RPUSH k e1 e2 ...` (한 명령의 인자 수가 너무 크면 나눠서) |
+  | Hash | `HSET k f1 v1 ...` |
+  | Set | `SADD k m1 ...` |
+  | ZSet | `ZADD k s1 m1 ...` |
+  | TTL이 있는 키 | 위 명령 뒤에 `PEXPIREAT k <절대 ms>` |
+
+  이미 만료된 키는 쓰지 않는다. 같은 파일을 재생해도 데이터셋이 같아야 하므로, 검증은 "rewrite 전 DB와 rewrite 파일 재생 후 DB 비교"로 한다(4-1의 `TestAOF_RestartRestoresData`와 같은 방식).
+- **핵심 쟁점: 락 없는 단일 executor와 백그라운드 직렬화**. `store.DB`는 락이 없고 모든 명령은 executor 하나에서만 실행된다(`internal/network/server.go`). rewrite goroutine이 DB를 직접 읽으면 이 전제가 깨진다. 선택지:
+  1. **스냅샷을 복제한 뒤 goroutine이 직렬화** (4-8 BGSAVE와 같은 방식, fork 대체). 복제하는 동안 executor가 멈추고 메모리가 일시적으로 늘지만, 이후 executor는 영향이 없다. 값 객체 중 `Object.Str`/`List`는 "제자리 수정 금지" 불변식이 있어(`internal/store/db.go`, `docs/summary/20261109-in-place-mutation-invariant-summary.md`) 참조만 복사해도 안전한 것으로 보인다. `Hash`/`Set` map과 `ZSet`은 제자리에서 바뀌므로 깊은 복사가 필요하다(⚠️ 코드로 전부 확인하지 않음, 착수 시 점검).
+  2. **executor 안에서 키를 조금씩 처리**하고 `Cron`처럼 틱마다 이어서 쓴다. 복제가 필요 없지만, 도중에 바뀐 키를 어떻게 일관되게 담을지가 어렵다.
+
+  제안은 1이다. 4-8과 구현을 공유할 수 있고 정합성 설명이 단순하다.
+- **필요한 `store.DB` 확장**: 지금은 모든 키를 순회하는 API가 없다(`Get/Set/Delete/Exists/Len`뿐). 스냅샷(키, 객체 복제, 만료 시각)을 만드는 메서드가 필요하다.
+- **rewrite 중 들어온 쓰기**: 실행 중인 AOF에는 그대로 append하면서, 같은 명령(4-4의 `logArgs` 결과)을 메모리 버퍼에도 쌓는다. rewrite가 끝나면 버퍼를 새 파일 뒤에 붙이고 `rename`으로 교체한 뒤 `AOF`가 새 파일을 가리키게 한다. 이 교체는 executor 위에서 해야 `Append`와 경쟁하지 않는다.
+- **`appendfsync`와의 상호작용**: 새 파일도 교체 전에 fsync해야 한다. `everysec` goroutine이 교체 중 닫힌 파일을 fsync하지 않도록, `AOF`가 파일을 바꾸는 시점의 동시 접근 경계를 정해야 한다(4-2의 "`Close`는 goroutine 종료를 기다림"과 같은 문제).
+- **검증 계획 (계획서 4-5)**:
+  - rewrite 전후 DB 동일성(모든 타입, TTL 포함).
+  - rewrite 중에 쓰기 부하를 줘도 유실 없음: rewrite를 시작하고 명령을 계속 보낸 뒤 재시작해 마지막 쓰기까지 복원되는지 본다.
+  - 파일 크기가 실제로 줄어드는지(같은 키를 반복 `INCR`한 파일로 비교).
+- **열린 질문**:
+  - 복제 비용: 키가 많을 때 executor가 얼마나 멈추는지, 복제 중 메모리가 얼마나 느는지 측정이 필요하다(⚠️ 미측정).
+  - rewrite 중 실패(디스크 가득, 쓰기 오류)하면 옛 파일을 그대로 유지하고 에러를 로그로만 남길지.
+  - 거대한 List/Set을 한 명령으로 쓸 때 인자 수 상한(Redis는 64개씩 나눔).
+  - rewrite 중 서버를 종료할 때 임시 파일 정리와 `Close` 순서.
+  - 자동 트리거(`auto-aof-rewrite-percentage` 같은 설정)는 범위에서 제외할지.
 
 #### 4-2 구현 메모 (`appendfsync`)
 
@@ -202,6 +239,26 @@ make bench   # go test -bench=. -benchmem ./...
 - 따라서 `everysec`의 "약 1초 이내 손실" 보장은 설계상의 기대이며 실측한 값이 아니다.
 - fsync 지연은 `redis-benchmark`가 본 값이고, 서버 끝단(executor)에서는 측정하지 않았다.
 
+#### 4-4 구현 메모 (만료를 절대 시각으로 기록)
+
+- **로그에 남기는 명령을 바꾼다** (`internal/command/propagate.go`의 `logArgs`, `Dispatcher.Handle`이 `Append` 직전에 호출):
+
+  | 실행한 명령 | AOF에 기록 |
+  |---|---|
+  | `EXPIRE k n` / `PEXPIRE k n` | `PEXPIREAT k <절대 ms>`, 이미 지난 시각이라 키가 지워졌다면 `DEL k` |
+  | `SET k v EX\|PX n [NX\|XX]` | `SET k v PXAT <절대 ms>` (NX/XX는 뺀다), 키가 이미 사라졌다면 `DEL k` |
+  | `EXPIREAT`, `PEXPIREAT`, `SET ... PXAT`, 그 외 | 받은 그대로 |
+
+  절대 시각은 명령이 실제로 저장한 값(`db.ExpireAt`)을 읽어 쓴다. 값과 TTL을 한 명령으로 기록하므로, `SET` 다음 `PEXPIREAT`를 따로 쓸 때처럼 그 사이에서 죽어 TTL 없는 키가 남는 일이 없다.
+- **`SET ... PXAT <ms>` 추가** (`dispatcher.go`의 `set`): 위 기록을 재생하기 위한 옵션이다. 0 이하는 `invalid expire time`, `EX`/`PX`와 같이 쓰면 syntax error, 이미 지난 시각이면 `OK`를 응답하고 키를 지운다. ⚠️ `EXAT`는 추가하지 않았다(필요 없음).
+- **NX/XX를 빼도 되는 이유**: 명령이 이미 성공한 뒤에 기록하고, 로그를 순서대로 재생하면 같은 상태에서 같은 판단이 나온다.
+- **재시작 시 동작**: 재생 시각이 원래 만료 시각을 지났다면 `PEXPIREAT`/`PXAT`가 곧바로 키를 지운다. 꺼져 있는 동안 만료된 키가 되살아나지 않는다. lazy/active expiry로 지워진 키의 `DEL`은 여전히 기록하지 않지만, 재생 때 같은 시각 비교로 지워지므로 결과가 같다(⚠️ 시스템 시계를 되돌리면 이 가정이 깨진다).
+- **검증**: `internal/command/ttl_aof_test.go`
+  - 상대 TTL 명령이 어떻게 기록되는지 10개 케이스.
+  - `SET ... PXAT` 동작(정상, 대소문자, 0·음수·숫자 아님, 값 누락, EX/PX와 혼용, 과거 시각, 거부 시 기존 값 유지).
+  - 재시작 후 TTL: 50초 뒤 재시작하면 100초 TTL은 50초가 남고, 30초 TTL 키는 되살아나지 않고, TTL 없는 키는 그대로.
+  - 실제 프로세스로도 `SET a v EX 100`·`EXPIRE s 3` 후 5초 뒤 재시작해, `a`의 PTTL이 약 5초 줄어 있고 `s`는 사라진 것을 확인했다.
+
 #### 4-3 구현 메모 (말단 손상 복구)
 
 - **동작**: 파일이 명령 중간에서 끝나면(`protocol.ErrIncomplete`) 그 불완전한 명령은 적용하지 않고, 파일을 마지막 완전한 명령의 끝까지 `os.Truncate`한 뒤 시작을 계속한다. 로그에 `aof: <path> ended in a partial command; truncated N bytes`를 남긴다. Redis `aof-load-truncated yes`와 같은 방식이다.
@@ -221,7 +278,7 @@ make bench   # go test -bench=. -benchmem ./...
 - **기록 시점**: 명령 실행 직후 응답 전에 `write(2)` 한 번(`O_APPEND`). 쓰기에 실패하면 `-ERR failed to write the append only file`을 응답한다(⚠️ 이때 메모리에는 이미 반영돼 있다. Redis는 정책에 따라 종료하거나 재시도하며 이 부분은 다르다).
 - **재생 중에는 로그를 붙이지 않는다**: `main.go`의 `openAOF`가 재생을 끝낸 뒤에 `SetLogger`를 호출한다. 재시작을 반복해도 파일이 커지지 않는다.
 - **알려진 한계 (이후 작업에서 해소)**:
-  - ⚠️ **TTL이 틀린다 (4-4)**: `EXPIRE`/`PEXPIRE`/`SET ... EX|PX`는 상대 시각 원문 그대로 기록돼 재시작 후 TTL이 재시작 시각부터 다시 시작한다. 값은 정확하다. 만료로 지워진 키의 `DEL`도 기록하지 않는다.
+  - **TTL (4-4에서 해소)**: 4-1 시점에는 `EXPIRE`/`PEXPIRE`/`SET ... EX|PX`가 상대 시각 원문 그대로 기록돼 재시작 후 TTL이 다시 시작했다. 아래 4-4 메모 참고.
   - **fsync 없음 (4-2에서 정책 추가)**: 4-1 시점에는 fsync가 없어 기계 전체가 죽으면 최근 명령을 잃을 수 있었다. 이제 `-appendfsync`로 선택한다.
   - **손상 파일 (4-3에서 말단은 해소)**: 잘린 말단은 복구하지만 중간 손상은 여전히 손상 앞까지 적용하고 시작을 중단한다(`log.Fatalf`). 아래 4-3 메모 참고.
   - **재생은 파일 전체를 메모리에 읽는다**, 파일은 계속 커진다(rewrite는 4-5).
