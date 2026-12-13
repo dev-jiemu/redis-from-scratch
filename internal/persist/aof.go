@@ -123,33 +123,49 @@ func (a *AOF) Close() error {
 // in order, and returns how many it applied. A missing file is not an error:
 // it means there is nothing to restore.
 //
-// The whole file is read into memory first. A truncated or corrupt file stops
-// the load with an error after the commands before the damage were applied;
-// repairing a cut-off tail is task 4-3.
-func Load(path string, apply func(args [][]byte)) (int, error) {
+// If the file ends in the middle of a command (the process or machine died
+// during an append), that partial command is not applied: Load truncates the
+// file to the end of the last complete command so later appends start on a
+// command boundary, and returns the number of bytes it cut off. This is Redis
+// aof-load-truncated yes.
+//
+// Damage that is not a cut-off tail (garbage bytes, a complete value that is
+// not a command) stops the load with an error after the commands before it
+// were applied, and the file is left untouched.
+//
+// The whole file is read into memory first.
+func Load(path string, apply func(args [][]byte)) (n int, truncated int64, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return 0, 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("read aof: %w", err)
+		return 0, 0, fmt.Errorf("read aof: %w", err)
 	}
 
-	var n, offset int
+	var offset int
 	for offset < len(data) {
 		v, consumed, err := protocol.Parse(data[offset:])
+		if errors.Is(err, protocol.ErrIncomplete) {
+			// The whole file is in memory, so nothing more can arrive: this
+			// is the cut-off tail.
+			if err := os.Truncate(path, int64(offset)); err != nil {
+				return n, 0, fmt.Errorf("truncate aof at byte %d: %w", offset, err)
+			}
+			return n, int64(len(data) - offset), nil
+		}
 		if err != nil {
-			return n, fmt.Errorf("aof command %d at byte %d: %w", n+1, offset, err)
+			return n, 0, fmt.Errorf("aof command %d at byte %d: %w", n+1, offset, err)
 		}
 		args, ok := commandArgs(v)
 		if !ok {
-			return n, fmt.Errorf("aof command %d at byte %d: not an array of bulk strings", n+1, offset)
+			return n, 0, fmt.Errorf("aof command %d at byte %d: not an array of bulk strings", n+1, offset)
 		}
 		apply(args)
 		n++
 		offset += consumed
 	}
-	return n, nil
+	return n, 0, nil
 }
 
 // commandArgs converts a parsed RESP array of bulk strings into command args.

@@ -42,7 +42,8 @@ make bench   # go test -bench=. -benchmem ./...
 | 3 | TTL / Expiry (`EXPIRE` 계열, `TTL/PTTL`, `PERSIST`, `SET EX/PX/NX/XX`, lazy + active expiry) | ✅ 완료 |
 | 4-1 | AOF: 쓰기 명령 RESP append, 시작 시 재생 | ✅ 완료 |
 | 4-2 | `-appendfsync always\|everysec\|no` fsync 정책 | ✅ 완료 |
-| 4-3 ~ 4-9 | 손상 파일 처리, TTL 절대 시각, rewrite, RDB | ⏳ 예정 |
+| 4-3 | AOF 말단 손상(잘린 명령) 복구 | ✅ 완료 |
+| 4-4 ~ 4-9 | TTL 절대 시각, rewrite, RDB | ⏳ 예정 |
 | 5 ~ 7 | 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
 
 ### Phase 1 완료 기준 검증 결과 (2026-11-01, redis-server 8.10.3 대조)
@@ -167,7 +168,7 @@ make bench   # go test -bench=. -benchmem ./...
 
 ### 다음에 이어서 할 작업: Phase 4-A — AOF
 
-구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) → 4-3 말단 손상 처리 → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 → 4-5 `BGREWRITEAOF`.
+구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) ✅ → 4-3 말단 손상 처리 ✅ → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 → 4-5 `BGREWRITEAOF`.
 
 #### 4-2 구현 메모 (`appendfsync`)
 
@@ -201,6 +202,17 @@ make bench   # go test -bench=. -benchmem ./...
 - 따라서 `everysec`의 "약 1초 이내 손실" 보장은 설계상의 기대이며 실측한 값이 아니다.
 - fsync 지연은 `redis-benchmark`가 본 값이고, 서버 끝단(executor)에서는 측정하지 않았다.
 
+#### 4-3 구현 메모 (말단 손상 복구)
+
+- **동작**: 파일이 명령 중간에서 끝나면(`protocol.ErrIncomplete`) 그 불완전한 명령은 적용하지 않고, 파일을 마지막 완전한 명령의 끝까지 `os.Truncate`한 뒤 시작을 계속한다. 로그에 `aof: <path> ended in a partial command; truncated N bytes`를 남긴다. Redis `aof-load-truncated yes`와 같은 방식이다.
+- **왜 잘라내나**: 그대로 두면 이후 append가 잘린 바이트 뒤에 붙어 파일 전체가 다시 파싱 불가가 된다.
+- **시그니처**: `persist.Load(path, apply) (n int, truncated int64, err error)`. `truncated`는 잘라낸 바이트 수다. `Load`가 파일을 수정하므로 이름보다 부작용이 크다는 점에 주의(⚠️ 호출 지점이 `main.go` 하나뿐이라 분리하지 않았다).
+- **복구하지 않는 경우**: 말단이 아닌 손상(알 수 없는 바이트, 배열이 아닌 값, 빈 배열, null/정수 원소)은 이전처럼 손상 앞까지 적용하고 에러로 중단하며 파일은 건드리지 않는다. Redis의 말단 복구와 같은 범위다.
+- **알려진 한계**:
+  - ⚠️ 파일 전체가 메모리에 있어 `ErrIncomplete`는 항상 "파일 끝"을 뜻한다. 그런데 중간의 깨진 길이 헤더가 큰 값(예: `$99999999`)이면 파서가 "더 읽어야 함"으로 보고 그 지점부터 끝까지를 말단으로 잘라낼 수 있다(⚠️ 파서의 길이 상한과 함께 확인 필요, 미검증).
+  - 잘라낸 바이트는 복구 불가로 삭제된다(백업 없음).
+- **검증**: `internal/persist/aof_test.go`의 `TestLoad_TruncatedTailIsDroppedAtEveryCut`이 명령 3개(바이너리 값 포함) 파일을 **모든 바이트 위치(0~끝)**에서 잘라, 완전한 명령까지만 적용되고 잘린 바이트 수와 파일 내용이 맞는지 확인한다. `TestLoad_AppendAfterTruncatedTailStaysReplayable`는 복구 후 append한 파일이 다시 정상 재생되는지 본다. 실제 프로세스로도 잘린 AOF로 시작해 복구 로그, 앞 명령 복원, 이후 쓰기를 확인했다.
+
 #### 4-1 구현 메모
 
 - **사용법**: `go run ./cmd/server -aof appendonly.aof`. 기본값은 빈 문자열이라 영속성이 꺼져 있다(Redis `appendonly no`). 시작 시 파일이 있으면 재생하고(`aof: replayed N commands`), 이후 쓰기 명령을 이어서 append한다.
@@ -211,7 +223,7 @@ make bench   # go test -bench=. -benchmem ./...
 - **알려진 한계 (이후 작업에서 해소)**:
   - ⚠️ **TTL이 틀린다 (4-4)**: `EXPIRE`/`PEXPIRE`/`SET ... EX|PX`는 상대 시각 원문 그대로 기록돼 재시작 후 TTL이 재시작 시각부터 다시 시작한다. 값은 정확하다. 만료로 지워진 키의 `DEL`도 기록하지 않는다.
   - **fsync 없음 (4-2에서 정책 추가)**: 4-1 시점에는 fsync가 없어 기계 전체가 죽으면 최근 명령을 잃을 수 있었다. 이제 `-appendfsync`로 선택한다.
-  - **손상 파일 (4-3)**: 잘린 명령이나 깨진 바이트가 있으면 손상 앞까지 적용하고 시작을 중단한다(`log.Fatalf`).
+  - **손상 파일 (4-3에서 말단은 해소)**: 잘린 말단은 복구하지만 중간 손상은 여전히 손상 앞까지 적용하고 시작을 중단한다(`log.Fatalf`). 아래 4-3 메모 참고.
   - **재생은 파일 전체를 메모리에 읽는다**, 파일은 계속 커진다(rewrite는 4-5).
 - **검증**: 단위 테스트(`internal/command/aof_test.go`: 기록 기준 53개 케이스, 모든 타입의 쓰기 → 파일 → 다른 DB에 재생해 읽기 결과 비교; `internal/persist/aof_test.go`; `store`의 dirty). 실제 프로세스로도 `kill -9` 후 재시작해 String/List/Hash/Set/ZSet 복원과 재시작 후 쓰기 이어붙임을 확인했다.
 

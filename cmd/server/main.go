@@ -63,7 +63,7 @@ func main() {
 // are not written back into the file.
 func openAOF(d *command.Dispatcher, path string, policy persist.SyncPolicy) *persist.AOF {
 	var failed int
-	n, err := persist.Load(path, func(args [][]byte) {
+	n, truncated, err := persist.Load(path, func(args [][]byte) {
 		if d.Handle(args).Kind == protocol.Error {
 			failed++
 		}
@@ -72,6 +72,9 @@ func openAOF(d *command.Dispatcher, path string, policy persist.SyncPolicy) *per
 		log.Fatalf("load %s: %v", path, err)
 	}
 	log.Printf("aof: replayed %d commands from %s (%d error replies)", n, path, failed)
+	if truncated > 0 {
+		log.Printf("aof: %s ended in a partial command; truncated %d bytes", path, truncated)
+	}
 
 	aof, err := persist.OpenAOF(path, policy)
 	if err != nil {

@@ -177,7 +177,7 @@ func TestAOF_RestartRestoresData(t *testing.T) {
 
 	// 두 번째 서버: 파일을 재생해 복원한다. 재생 중에는 로그를 붙이지 않는다.
 	d2 := New(store.New())
-	n, err := aofstore.Load(path, func(args [][]byte) { d2.Handle(args) })
+	n, _, err := aofstore.Load(path, func(args [][]byte) { d2.Handle(args) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestAOF_ReplayDoesNotGrowFile(t *testing.T) {
 	var counts []int
 	for i := 0; i < 2; i++ {
 		d := New(store.New())
-		n, err := aofstore.Load(path, func(a [][]byte) { d.Handle(a) })
+		n, _, err := aofstore.Load(path, func(a [][]byte) { d.Handle(a) })
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -60,7 +60,7 @@ func TestAOF_ReopenAppends(t *testing.T) {
 		aof.Close()
 	}
 	var got [][]string
-	n, err := Load(path, func(a [][]byte) { got = append(got, toStrings(a)) })
+	n, _, err := Load(path, func(a [][]byte) { got = append(got, toStrings(a)) })
 	if err != nil || n != 2 {
 		t.Fatalf("Load = %d, %v; want 2, nil", n, err)
 	}
@@ -94,7 +94,7 @@ func TestLoad_RoundTripBinarySafe(t *testing.T) {
 	aof.Close()
 
 	var got [][]string
-	n, err := Load(path, func(a [][]byte) { got = append(got, toStrings(a)) })
+	n, _, err := Load(path, func(a [][]byte) { got = append(got, toStrings(a)) })
 	if err != nil || n != len(cmds) {
 		t.Fatalf("Load = %d, %v; want %d, nil", n, err, len(cmds))
 	}
@@ -106,27 +106,26 @@ func TestLoad_RoundTripBinarySafe(t *testing.T) {
 func TestLoad_MissingOrEmptyFile(t *testing.T) {
 	called := false
 	apply := func([][]byte) { called = true }
-	if n, err := Load(filepath.Join(t.TempDir(), "nope.aof"), apply); n != 0 || err != nil {
-		t.Errorf("missing file: Load = %d, %v; want 0, nil", n, err)
+	if n, tr, err := Load(filepath.Join(t.TempDir(), "nope.aof"), apply); n != 0 || tr != 0 || err != nil {
+		t.Errorf("missing file: Load = %d, %d, %v; want 0, 0, nil", n, tr, err)
 	}
 	path := tempPath(t)
 	os.WriteFile(path, nil, 0o644)
-	if n, err := Load(path, apply); n != 0 || err != nil {
-		t.Errorf("empty file: Load = %d, %v; want 0, nil", n, err)
+	if n, tr, err := Load(path, apply); n != 0 || tr != 0 || err != nil {
+		t.Errorf("empty file: Load = %d, %d, %v; want 0, 0, nil", n, tr, err)
 	}
 	if called {
 		t.Error("apply was called")
 	}
 }
 
-// 손상된 파일은 손상 앞의 명령까지 적용하고 에러를 낸다(말단 복구는 4-3).
+// 잘린 말단이 아닌 손상은 손상 앞의 명령까지 적용하고 에러를 내며 파일은 건드리지 않는다.
 func TestLoad_DamagedFileStopsWithError(t *testing.T) {
 	good := "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
 	tests := []struct {
 		name string
 		tail string
 	}{
-		{"truncated command", "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r"},
 		{"garbage", "hello\r\n"},
 		{"not an array", "+OK\r\n"},
 		{"empty array", "*0\r\n"},
@@ -138,7 +137,10 @@ func TestLoad_DamagedFileStopsWithError(t *testing.T) {
 			path := tempPath(t)
 			os.WriteFile(path, []byte(good+tt.tail), 0o644)
 			var applied int
-			n, err := Load(path, func([][]byte) { applied++ })
+			n, tr, err := Load(path, func([][]byte) { applied++ })
+			if got, _ := os.ReadFile(path); string(got) != good+tt.tail || tr != 0 {
+				t.Errorf("file modified or truncated = %d on a non-tail error", tr)
+			}
 			if err == nil {
 				t.Fatal("Load returned nil error")
 			}
@@ -256,5 +258,75 @@ func TestAOF_EverySecSyncsInBackgroundAndStopsOnClose(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if n.Load() != after {
 		t.Error("background sync continued after Close")
+	}
+}
+
+// 파일을 어느 바이트에서 잘라도 완전한 명령까지만 적용하고, 잘린 말단은 파일에서 제거한다.
+func TestLoad_TruncatedTailIsDroppedAtEveryCut(t *testing.T) {
+	cmds := [][]string{
+		{"SET", "a", "1"},
+		{"RPUSH", "l", "", "x y"},
+		{"SET", "bin", "\r\n$3\r\n"},
+	}
+	var full []byte
+	var ends []int // end offset of each complete command
+	src := tempPath(t)
+	aof, _ := OpenAOF(src, SyncNo)
+	for _, c := range cmds {
+		if err := aof.Append(args(c...)); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(src)
+		ends = append(ends, len(data))
+		full = data
+	}
+	aof.Close()
+
+	for cut := 0; cut <= len(full); cut++ {
+		path := tempPath(t)
+		os.WriteFile(path, full[:cut], 0o644)
+
+		wantN, wantEnd := 0, 0
+		for i, e := range ends {
+			if e <= cut {
+				wantN, wantEnd = i+1, e
+			}
+		}
+		var got [][]string
+		n, tr, err := Load(path, func(a [][]byte) { got = append(got, toStrings(a)) })
+		if err != nil {
+			t.Fatalf("cut %d: %v", cut, err)
+		}
+		if n != wantN || len(got) != wantN || (wantN > 0 && !reflect.DeepEqual(got, cmds[:wantN])) {
+			t.Errorf("cut %d: applied %d (%v), want first %d commands", cut, n, got, wantN)
+		}
+		if tr != int64(cut-wantEnd) {
+			t.Errorf("cut %d: truncated %d bytes, want %d", cut, tr, cut-wantEnd)
+		}
+		if data, _ := os.ReadFile(path); !reflect.DeepEqual(data, full[:wantEnd]) {
+			t.Errorf("cut %d: file is %d bytes after load, want %d", cut, len(data), wantEnd)
+		}
+	}
+}
+
+// 말단을 잘라낸 뒤에는 새 명령이 명령 경계에서 이어 붙는다.
+func TestLoad_AppendAfterTruncatedTailStaysReplayable(t *testing.T) {
+	path := tempPath(t)
+	good := "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n"
+	os.WriteFile(path, []byte(good+"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r"), 0o644)
+	if _, _, err := Load(path, func([][]byte) {}); err != nil {
+		t.Fatal(err)
+	}
+	aof, _ := OpenAOF(path, SyncNo)
+	aof.Append(args("SET", "c", "3"))
+	aof.Close()
+
+	var got [][]string
+	n, tr, err := Load(path, func(a [][]byte) { got = append(got, toStrings(a)) })
+	if err != nil || tr != 0 || n != 2 {
+		t.Fatalf("reload = %d, %d, %v; want 2, 0, nil", n, tr, err)
+	}
+	if !reflect.DeepEqual(got, [][]string{{"SET", "a", "1"}, {"SET", "c", "3"}}) {
+		t.Errorf("replayed %v", got)
 	}
 }
