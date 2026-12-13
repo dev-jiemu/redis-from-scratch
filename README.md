@@ -41,7 +41,8 @@ make bench   # go test -bench=. -benchmem ./...
 | 2-5 | ZSet (`ZADD/ZSCORE/ZRANGE/ZRANGEBYSCORE/ZREM`), Skip List + dict 이중 구조 | ✅ 완료 |
 | 3 | TTL / Expiry (`EXPIRE` 계열, `TTL/PTTL`, `PERSIST`, `SET EX/PX/NX/XX`, lazy + active expiry) | ✅ 완료 |
 | 4-1 | AOF: 쓰기 명령 RESP append, 시작 시 재생 | ✅ 완료 |
-| 4-2 ~ 4-9 | `appendfsync` 정책, 손상 파일 처리, TTL 절대 시각, rewrite, RDB | ⏳ 예정 |
+| 4-2 | `-appendfsync always\|everysec\|no` fsync 정책 | ✅ 완료 |
+| 4-3 ~ 4-9 | 손상 파일 처리, TTL 절대 시각, rewrite, RDB | ⏳ 예정 |
 | 5 ~ 7 | 심화 기능, event loop 교체, 인코딩 최적화 | ⏳ 예정 |
 
 ### Phase 1 완료 기준 검증 결과 (2026-11-01, redis-server 8.10.3 대조)
@@ -168,20 +169,37 @@ make bench   # go test -bench=. -benchmem ./...
 
 구현 계획서: `docs/2026-10-25-redis-implementation-plan.md` Phase 4 참고. 4-1 완료, 남은 작업은 4-2 `appendfsync` 정책(`always`/`everysec`/`no`) → 4-3 말단 손상 처리 → 4-4 만료를 `PEXPIREAT` 절대 시각으로 기록 → 4-5 `BGREWRITEAOF`.
 
-#### 4-2 진행 계획 (미착수, 방향 메모)
+#### 4-2 구현 메모 (`appendfsync`)
 
-4-1을 검토한 뒤 이어서 진행한다. 아래는 아직 확정이 아니라 제안이다.
+- **사용법**: `go run ./cmd/server -aof appendonly.aof -appendfsync always|everysec|no`. 기본값은 Redis와 같은 `everysec`, 잘못된 값은 시작 시 에러로 거부한다.
+- **`always`**: `AOF.Append`가 `write` 직후 `fsync`하고, 그 뒤에 응답한다. 실패하면 4-1의 쓰기 실패와 같은 `-ERR failed to write the append only file` 경로를 쓴다. `Logger` 인터페이스는 바뀌지 않았다.
+- **`everysec`**: 1초마다 `fsync`하는 goroutine을 둔다. executor는 기다리지 않는다. `fsync`는 `Write`와 동시에 불러도 안전해서 락이 없고, `Close`는 중지 신호를 보낸 뒤 goroutine이 끝나길 기다리고 나서 파일을 닫는다. fsync 실패는 로그만 남기고 클라이언트에는 알리지 않는다.
+- **`no`**: 실행 중에는 fsync하지 않는다.
+- **`Close`는 정책과 무관하게 마지막에 fsync한다** (⚠️ Redis의 종료 시 동작은 대조하지 않았다).
+- **시그니처 변경**: `persist.OpenAOF(path, policy)`.
+- **테스트 (`internal/persist/aof_test.go`)**: 정책 파싱, `always`의 Append당 fsync 1회, fsync 에러 전파, `no`는 Close에서만 fsync, `everysec`의 백그라운드 fsync와 Close 후 goroutine 종료. fsync는 주입한 카운터로 호출 횟수만 확인한다(디스크에 실제로 내려갔는지는 검증하지 않는다).
 
-- **플래그**: `-appendfsync always|everysec|no`, 기본값은 Redis와 같은 `everysec`. 잘못된 값은 시작 시 에러로 거부한다.
-- **`always`**: 명령마다 `write` 뒤에 `fsync`하고 그 다음에 응답한다. fsync 실패 시 4-1의 쓰기 실패와 같은 에러 응답 경로를 쓴다.
-- **`everysec`**: 별도 goroutine이 1초마다 `fsync`한다. 이 goroutine은 `AOF.Close()`가 종료 신호를 보내고 끝날 때까지 기다려, 언제 어떻게 끝나는지 분명히 한다(goroutine 누수 방지). executor는 fsync를 기다리지 않는다. `Append`와 fsync goroutine이 같은 `*os.File`을 쓰므로 동시 접근 경계를 정해야 한다(fsync는 `Write`와 동시 호출해도 안전하지만 `Close`와는 아니다).
-- **`no`**: fsync하지 않고 OS에 맡긴다(4-1의 현재 동작).
-- **검증 (계획서 4-2 + Phase 4 완료 기준)**:
-  - 정책별 처리량 벤치마크 비교표: `redis-benchmark -t set -q -n 100000`을 `always`/`everysec`/`no`와 AOF 끔에 대해 측정하고, 단일 실행임을 밝혀 README에 표로 남긴다.
-  - `kill -9` 후 재시작 시 `everysec`은 약 1초 이내 손실만 발생함을 테스트로 입증한다. 단, 프로세스 `kill -9`는 OS 버퍼에 이미 있는 데이터를 잃지 않으므로 기계 전체 크래시와는 구분해서 적어야 한다(⚠️ 이 점을 테스트로 어떻게 보일지 결정 필요).
-- **열린 질문**:
-  - fsync 지연이 executor를 막는 `always`에서 응답 지연을 얼마나 허용할지(벤치마크로만 확인).
-  - `everysec` goroutine이 fsync 중 `Append`를 막지 않도록 락 없이 갈지(fsync는 `*os.File`에 동시 호출 가능) 확인 필요.
+##### 정책별 처리량 벤치마크
+
+`redis-benchmark -p 6390 -t set -q -n 100000`(기본 50 클라이언트, 파이프라인 없음)을 설정마다 서버를 새로 띄워 3회씩 측정했다. 단위는 requests/sec.
+
+| 설정 | 1회 | 2회 | 3회 | 평균 | p50 지연(대표) |
+|---|---|---|---|---|---|
+| AOF 끔 | 147,929 | 154,799 | 151,515 | 약 151,400 | 0.19 ms |
+| `no` | 144,092 | 141,643 | 149,254 | 약 145,000 | 0.21 ms |
+| `everysec` | 105,374 | 145,560 | 146,628 | 약 132,500 | 0.21 ms |
+| `always` | 337 | 367 | 347 | 약 350 | 약 150 ms |
+
+- **환경**: Apple M5 Pro, Darwin 27.2.0, 로컬 루프백, 서버와 벤치마크 같은 머신. 실행 횟수가 적고 분산을 구하지 않았으니 참고용이다.
+- **`everysec` 1회차(105k)는 이상치**로 보인다. 원인은 확인하지 않았다(⚠️ 확인 필요). 2·3회차는 `no`와 같은 수준이다.
+- **`always`가 약 430배 느리다**. ⚠️ macOS에서 Go의 `File.Sync`는 `F_FULLFSYNC`(디스크 캐시까지 flush)를 쓰는 것으로 알고 있으며, 이것이 원인일 가능성이 높지만 코드·시스템콜로 확인하지 않았다. Linux의 `fsync` 수치와 직접 비교하면 안 된다.
+- 명령이 executor에서 하나씩 직렬 처리되므로 `always`는 fsync 지연이 그대로 처리량 상한이 된다(1/지연 ≈ 요청/초, 50개 클라이언트가 한 executor를 기다림). Redis의 group commit 같은 최적화는 없다.
+
+##### 검증의 한계
+
+- **fsync 효과는 자동 테스트로 입증하지 못했다.** 프로세스 `kill -9`는 이미 `write(2)`로 OS 버퍼에 들어간 데이터를 잃지 않으므로, `always`/`everysec`/`no` 모두 프로세스 종료만으로는 결과가 같다. fsync가 실제로 막아 주는 기계 전체 크래시(전원 차단, 커널 패닉)는 이 저장소에서 재현할 수 없다. 테스트는 fsync 호출 시점·횟수(주입한 카운터)와 goroutine 종료까지만 확인한다.
+- 따라서 `everysec`의 "약 1초 이내 손실" 보장은 설계상의 기대이며 실측한 값이 아니다.
+- fsync 지연은 `redis-benchmark`가 본 값이고, 서버 끝단(executor)에서는 측정하지 않았다.
 
 #### 4-1 구현 메모
 
@@ -192,7 +210,7 @@ make bench   # go test -bench=. -benchmem ./...
 - **재생 중에는 로그를 붙이지 않는다**: `main.go`의 `openAOF`가 재생을 끝낸 뒤에 `SetLogger`를 호출한다. 재시작을 반복해도 파일이 커지지 않는다.
 - **알려진 한계 (이후 작업에서 해소)**:
   - ⚠️ **TTL이 틀린다 (4-4)**: `EXPIRE`/`PEXPIRE`/`SET ... EX|PX`는 상대 시각 원문 그대로 기록돼 재시작 후 TTL이 재시작 시각부터 다시 시작한다. 값은 정확하다. 만료로 지워진 키의 `DEL`도 기록하지 않는다.
-  - **fsync 없음 (4-2)**: 프로세스 `kill -9`는 견디지만(OS 버퍼에 이미 있음) 기계 전체가 죽으면 최근 명령을 잃을 수 있다.
+  - **fsync 없음 (4-2에서 정책 추가)**: 4-1 시점에는 fsync가 없어 기계 전체가 죽으면 최근 명령을 잃을 수 있었다. 이제 `-appendfsync`로 선택한다.
   - **손상 파일 (4-3)**: 잘린 명령이나 깨진 바이트가 있으면 손상 앞까지 적용하고 시작을 중단한다(`log.Fatalf`).
   - **재생은 파일 전체를 메모리에 읽는다**, 파일은 계속 커진다(rewrite는 4-5).
 - **검증**: 단위 테스트(`internal/command/aof_test.go`: 기록 기준 53개 케이스, 모든 타입의 쓰기 → 파일 → 다른 DB에 재생해 읽기 결과 비교; `internal/persist/aof_test.go`; `store`의 dirty). 실제 프로세스로도 `kill -9` 후 재시작해 String/List/Hash/Set/ZSet 복원과 재시작 후 쓰기 이어붙임을 확인했다.

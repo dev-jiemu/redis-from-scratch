@@ -18,7 +18,13 @@ import (
 func main() {
 	addr := flag.String("addr", ":6379", "listen address")
 	aofPath := flag.String("aof", "", "append-only file path (empty disables persistence)")
+	appendfsync := flag.String("appendfsync", "everysec", "AOF fsync policy: always, everysec or no")
 	flag.Parse()
+
+	policy, err := persist.ParseSyncPolicy(*appendfsync)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -27,7 +33,7 @@ func main() {
 	dispatcher := command.New(store.New())
 	var aof *persist.AOF
 	if *aofPath != "" {
-		aof = openAOF(dispatcher, *aofPath)
+		aof = openAOF(dispatcher, *aofPath, policy)
 	}
 	srv := network.New(dispatcher)
 
@@ -55,7 +61,7 @@ func main() {
 // openAOF replays the file into d, then makes d append new write commands to
 // it. The logger is attached only after the replay so the replayed commands
 // are not written back into the file.
-func openAOF(d *command.Dispatcher, path string) *persist.AOF {
+func openAOF(d *command.Dispatcher, path string, policy persist.SyncPolicy) *persist.AOF {
 	var failed int
 	n, err := persist.Load(path, func(args [][]byte) {
 		if d.Handle(args).Kind == protocol.Error {
@@ -67,7 +73,7 @@ func openAOF(d *command.Dispatcher, path string) *persist.AOF {
 	}
 	log.Printf("aof: replayed %d commands from %s (%d error replies)", n, path, failed)
 
-	aof, err := persist.OpenAOF(path)
+	aof, err := persist.OpenAOF(path, policy)
 	if err != nil {
 		log.Fatal(err)
 	}

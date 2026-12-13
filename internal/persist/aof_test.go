@@ -1,11 +1,14 @@
 package persist
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func tempPath(t *testing.T) string {
@@ -23,7 +26,7 @@ func args(a ...string) [][]byte {
 
 func TestAOF_AppendWritesRESP(t *testing.T) {
 	path := tempPath(t)
-	aof, err := OpenAOF(path)
+	aof, err := OpenAOF(path, SyncNo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +52,7 @@ func TestAOF_AppendWritesRESP(t *testing.T) {
 func TestAOF_ReopenAppends(t *testing.T) {
 	path := tempPath(t)
 	for _, k := range []string{"a", "b"} {
-		aof, err := OpenAOF(path)
+		aof, err := OpenAOF(path, SyncNo)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,7 +80,7 @@ func toStrings(a [][]byte) []string {
 
 func TestLoad_RoundTripBinarySafe(t *testing.T) {
 	path := tempPath(t)
-	aof, _ := OpenAOF(path)
+	aof, _ := OpenAOF(path, SyncNo)
 	cmds := [][]string{
 		{"SET", "key\r\n", "va\x00lue\r\n$3\r\n"},
 		{"SET", "empty", ""},
@@ -146,5 +149,112 @@ func TestLoad_DamagedFileStopsWithError(t *testing.T) {
 				t.Errorf("error %q does not name the damaged command and offset", err)
 			}
 		})
+	}
+}
+
+func TestParseSyncPolicy(t *testing.T) {
+	for in, want := range map[string]SyncPolicy{"always": SyncAlways, "everysec": SyncEverySec, "no": SyncNo} {
+		got, err := ParseSyncPolicy(in)
+		if err != nil || got != want {
+			t.Errorf("ParseSyncPolicy(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "always ", "EVERYSEC", "yes"} {
+		if _, err := ParseSyncPolicy(in); err == nil {
+			t.Errorf("ParseSyncPolicy(%q) succeeded, want error", in)
+		}
+	}
+}
+
+// countSyncs replaces the AOF's fsync with a counter.
+func countSyncs(a *AOF) *atomic.Int32 {
+	var n atomic.Int32
+	a.sync = func() error { n.Add(1); return nil }
+	return &n
+}
+
+func TestAOF_AlwaysSyncsEveryAppend(t *testing.T) {
+	aof, err := OpenAOF(tempPath(t), SyncAlways)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := countSyncs(aof)
+	for i := 0; i < 3; i++ {
+		if err := aof.Append(args("SET", "k", "v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := n.Load(); got != 3 {
+		t.Errorf("syncs after 3 appends = %d, want 3", got)
+	}
+	aof.Close()
+}
+
+func TestAOF_AlwaysReportsSyncError(t *testing.T) {
+	aof, err := OpenAOF(tempPath(t), SyncAlways)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aof.sync = func() error { return errors.New("disk gone") }
+	if err := aof.Append(args("SET", "k", "v")); err == nil || !strings.Contains(err.Error(), "disk gone") {
+		t.Errorf("Append error = %v, want fsync failure", err)
+	}
+}
+
+func TestAOF_NoNeverSyncsWhileRunning(t *testing.T) {
+	aof, err := OpenAOF(tempPath(t), SyncNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := countSyncs(aof)
+	aof.Append(args("SET", "k", "v"))
+	if got := n.Load(); got != 0 {
+		t.Errorf("syncs = %d, want 0 before Close", got)
+	}
+	aof.Close()
+	if got := n.Load(); got != 1 {
+		t.Errorf("syncs after Close = %d, want 1", got)
+	}
+}
+
+func TestAOF_EverySecSyncsInBackgroundAndStopsOnClose(t *testing.T) {
+	aof, err := openAOF(tempPath(t), SyncEverySec, 5*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := aof.Close(); err != nil { // real goroutine starts and stops cleanly
+		t.Fatal(err)
+	}
+
+	// The loop reads a.sync on every tick, so build a fresh AOF with the
+	// counter in place rather than mutating a running one.
+	var n atomic.Int32
+	aof = &AOF{policy: SyncEverySec, sync: func() error { n.Add(1); return nil },
+		stop: make(chan struct{}), done: make(chan struct{})}
+	f, err := os.CreateTemp(t.TempDir(), "aof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aof.f = f
+	go aof.syncLoop(5 * time.Millisecond)
+
+	deadline := time.After(2 * time.Second)
+	for n.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("background syncs = %d, want >= 2", n.Load())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	aof.Close()
+	select {
+	case <-aof.done:
+	default:
+		t.Fatal("sync goroutine still running after Close")
+	}
+	after := n.Load()
+	time.Sleep(20 * time.Millisecond)
+	if n.Load() != after {
+		t.Error("background sync continued after Close")
 	}
 }

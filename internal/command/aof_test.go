@@ -148,7 +148,7 @@ func TestAOF_RestartRestoresData(t *testing.T) {
 
 	// 첫 번째 서버: 모든 타입에 쓰기 명령을 실행한다.
 	d1 := New(store.New())
-	aof, err := aofstore.OpenAOF(path)
+	aof, err := aofstore.OpenAOF(path, aofstore.SyncNo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestAOF_RestartRestoresData(t *testing.T) {
 func TestAOF_ReplayDoesNotGrowFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	d1 := New(store.New())
-	aof, _ := aofstore.OpenAOF(path)
+	aof, _ := aofstore.OpenAOF(path, aofstore.SyncNo)
 	d1.SetLogger(aof)
 	run(d1, "SET", "k", "v")
 	run(d1, "RPUSH", "l", "a")

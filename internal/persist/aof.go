@@ -3,31 +3,91 @@ package persist
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"time"
 
 	"redis-from-scratch/internal/protocol"
 )
+
+// SyncPolicy decides when the AOF is fsynced (Redis appendfsync).
+type SyncPolicy int
+
+const (
+	// SyncEverySec fsyncs from a background goroutine once per second, so a
+	// machine crash loses about a second of commands. It is the zero value
+	// because it is the Redis default.
+	SyncEverySec SyncPolicy = iota
+	// SyncAlways fsyncs after every Append, before the dispatcher replies.
+	SyncAlways
+	// SyncNo never fsyncs while running and leaves flushing to the OS.
+	SyncNo
+)
+
+// ParseSyncPolicy converts the -appendfsync flag value to a SyncPolicy.
+func ParseSyncPolicy(s string) (SyncPolicy, error) {
+	switch s {
+	case "always":
+		return SyncAlways, nil
+	case "everysec":
+		return SyncEverySec, nil
+	case "no":
+		return SyncNo, nil
+	}
+	return 0, fmt.Errorf("invalid appendfsync %q (want always, everysec or no)", s)
+}
 
 // AOF is an append-only file of write commands, each stored as the RESP array
 // a client would send (Redis appendonly.aof). Replaying the file in order
 // rebuilds the dataset.
 //
-// It is not safe for concurrent use: the dispatcher calls Append from the
-// single executor goroutine only. Append does not fsync yet, so a crash of the
-// machine (not just the process) can lose recent commands; fsync policies are
-// task 4-2.
+// Append and Close must be called from one goroutine only: the dispatcher
+// calls Append from the single executor goroutine. With SyncEverySec a
+// background goroutine also calls fsync, which is safe to run concurrently
+// with write on an *os.File; Close waits for that goroutine before closing the
+// file.
 type AOF struct {
-	f   *os.File
-	buf []byte // reused to encode one command
+	f      *os.File
+	buf    []byte // reused to encode one command
+	policy SyncPolicy
+	sync   func() error  // f.Sync; replaceable in tests
+	stop   chan struct{} // closes to stop the everysec goroutine
+	done   chan struct{} // closed when the everysec goroutine has exited
 }
 
 // OpenAOF opens path for appending, creating it if needed.
-func OpenAOF(path string) (*AOF, error) {
+func OpenAOF(path string, policy SyncPolicy) (*AOF, error) {
+	return openAOF(path, policy, time.Second)
+}
+
+func openAOF(path string, policy SyncPolicy, interval time.Duration) (*AOF, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open aof: %w", err)
 	}
-	return &AOF{f: f}, nil
+	a := &AOF{f: f, policy: policy, sync: f.Sync}
+	if policy == SyncEverySec {
+		a.stop = make(chan struct{})
+		a.done = make(chan struct{})
+		go a.syncLoop(interval)
+	}
+	return a, nil
+}
+
+func (a *AOF) syncLoop(interval time.Duration) {
+	defer close(a.done)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			if err := a.sync(); err != nil {
+				log.Printf("aof: fsync: %v", err)
+			}
+		case <-a.stop:
+			return
+		}
+	}
 }
 
 // Append writes args as one RESP command with a single write call.
@@ -40,12 +100,23 @@ func (a *AOF) Append(args [][]byte) error {
 	if _, err := a.f.Write(a.buf); err != nil {
 		return fmt.Errorf("write aof: %w", err)
 	}
+	if a.policy == SyncAlways {
+		if err := a.sync(); err != nil {
+			return fmt.Errorf("fsync aof: %w", err)
+		}
+	}
 	return nil
 }
 
-// Close closes the file.
+// Close stops the background fsync, flushes to disk whatever the policy, and
+// closes the file.
 func (a *AOF) Close() error {
-	return a.f.Close()
+	if a.stop != nil {
+		close(a.stop)
+		<-a.done
+	}
+	syncErr := a.sync()
+	return errors.Join(syncErr, a.f.Close())
 }
 
 // Load replays the commands in the file at path by calling apply for each one
